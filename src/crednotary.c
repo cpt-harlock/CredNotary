@@ -371,6 +371,12 @@ static int pin_links(struct crednotary_bpf *skel, const char *dir, bool timer)
 		fprintf(stderr, "crednotary: pin %s: %s\n", path, strerror(errno));
 		return -errno;
 	}
+	/* events stay in the ring buffer after the loader exits; -E reads them later */
+	snprintf(path, sizeof(path), "%s/events", dir);
+	if (bpf_map__pin(skel->maps.events, path)) {
+		fprintf(stderr, "crednotary: pin %s: %s\n", path, strerror(errno));
+		return -errno;
+	}
 #ifndef PG_COMPAT
 	if (timer) {
 		/* the in-kernel sweep lives while a user reference to this map exists */
@@ -474,12 +480,53 @@ static int adapt_to_kernel(struct crednotary_bpf *skel)
 	return 0;
 }
 
+/*
+ * Reads the events of a pinned instance (-E dir): the ring buffer is pinned by
+ * -P, so events produced while no loader was running are still there.
+ */
+static int watch_events(const char *dir, int timeout)
+{
+	char path[512];
+	struct ring_buffer *rb;
+	time_t start = time(NULL);
+	int fd, err = 0;
+
+	snprintf(path, sizeof(path), "%s/events", dir);
+	fd = bpf_obj_get(path);
+	if (fd < 0) {
+		fprintf(stderr, "crednotary: %s: %s\n", path, strerror(errno));
+		return 1;
+	}
+	rb = ring_buffer__new(fd, on_event, NULL, NULL);
+	if (!rb) {
+		fprintf(stderr, "crednotary: ring buffer: %s\n", strerror(errno));
+		close(fd);
+		return 1;
+	}
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	while (!stop) {
+		err = ring_buffer__poll(rb, 200);
+		if (err < 0 && err != -EINTR)
+			break;
+		err = 0;
+		fflush(stdout);
+		if (timeout && time(NULL) - start >= timeout)
+			break;
+	}
+	ring_buffer__free(rb);
+	close(fd);
+	return err ? 1 : 0;
+}
+
 static void usage(const char *p)
 {
-	fprintf(stderr, "usage: %s [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-P dir]\n"
+	fprintf(stderr, "usage: %s [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T] [-P dir]\n"
 			"       -q dir cgroup v2 for quarantine mode (default /sys/fs/cgroup/crednotary-quarantine)\n"
 			"       -s ms  interval of the sweep over all tasks (default 1000, 0 = off)\n"
-			"       %s -U dir    (orderly detach of a pinned instance)\n", p, p);
+			"       -T     in-kernel sweep (bpf_timer) instead of the loader's; with -P it keeps running after the loader exits\n"
+			"       %s -U dir    (orderly detach of a pinned instance)\n"
+			"       %s -E dir [-t s]  (print the events of a pinned instance)\n", p, p, p);
 	exit(2);
 }
 
@@ -487,14 +534,14 @@ int main(int argc, char **argv)
 {
 	struct crednotary_bpf *skel;
 	struct ring_buffer *rb = NULL;
-	const char *extra[16], *pin_dir = NULL;
+	const char *extra[16], *pin_dir = NULL, *watch_dir = NULL;
 	int nextra = 0, opt, err, timeout = 0, sweep_ms = 1000;
 	struct bpf_link *sweep = NULL;
 	long long next_sweep;
 	bool verbose = false, ktimer = false;
 	time_t start;
 
-	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:Th")) != -1) {
+	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:E:Th")) != -1) {
 		switch (opt) {
 		case 'm':
 			if (!strcmp(optarg, "log"))
@@ -537,10 +584,15 @@ int main(int argc, char **argv)
 		case 'T':
 			ktimer = true;
 			break;
+		case 'E':
+			watch_dir = optarg;
+			break;
 		default:
 			usage(argv[0]);
 		}
 	}
+	if (watch_dir)
+		return watch_events(watch_dir, timeout);
 
 	if (quarantine_dir && !quarantine_mode)
 		usage(argv[0]);	/* -q is valid only with -m quarantine */

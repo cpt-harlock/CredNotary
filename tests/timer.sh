@@ -46,6 +46,9 @@ echo "---- loader exited, in-kernel sweep (expected: killed-by-sweep)"
 start_pinned -T
 echo "RESULT pins: $(ls $PINS | wc -l) pg_timer=$([ -e $PINS/pg_timer ] && echo yes || echo no)"
 dormant timer-sweep
+echo "---- the event produced while no loader ran is still in the pinned ring buffer"
+$PG -E $PINS -t 1 > /tmp/ev.log 2>&1
+grep -q "CRED_TAMPER hook=sweep" /tmp/ev.log && echo "RESULT events-after-loader-exit: sweep event found" || { echo "RESULT events-after-loader-exit: NOT found"; sed 's/^/    /' /tmp/ev.log; }
 echo "---- legitimate transitions while the timer runs"
 $ALICE /tmp/suid-check
 /tmp/suid-check dance
