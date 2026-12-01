@@ -16,3 +16,4 @@ for n in 0 1000 4000; do
 	[ -n "$pids" ] && kill $pids 2>/dev/null
 	for p in $pids; do wait $p 2>/dev/null; done
 done
+exit 0

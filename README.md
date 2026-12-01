@@ -35,10 +35,10 @@ CredNotary was developed on Linux 7.3.1. The loader must run as root.
 
 ## Building
 
-The build uses libbpf and bpftool from a kernel source tree, and links the loader statically so that it also runs in the busybox VM below. You need clang, gcc, make, libelf, zlib and libzstd (static versions included), and a configured kernel tree in `KSRC` (default `~/kernels/linux-7.3.1`).
+The build uses libbpf and bpftool from a kernel source tree, and links the loader statically so that it also runs in the busybox VM below. You need clang, gcc, make, libelf, zlib and libzstd (static versions included), and a configured, built kernel tree, which you pass as `KSRC` (the Makefile default, `~/kernels/linux-7.3.1`, is only a placeholder: set it to your own tree, for example the one `vm/build-kernel.sh` creates).
 
 ```sh
-make deps KSRC=~/kernels/linux-7.3.1   # once: build/libbpf, build/bpftool, build/bpftool-static
+make deps KSRC=<kernel tree>           # once: build/libbpf, build/bpftool, build/bpftool-static
 make crednotary                        # -> build/crednotary
 make                                   # also compat variants, privsim, test helpers, benchmark
 ```
