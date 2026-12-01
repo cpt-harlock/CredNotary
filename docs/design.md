@@ -125,7 +125,7 @@ For every task, CredNotary keeps a copy of the last credentials that the kernel'
 ```mermaid
 flowchart LR
     subgraph US["user space"]
-        LD["<b>crednotary loader</b><br/>start-up and detach<br/>sweep timer (-s ms)<br/>event printer<br/>quarantine (cgroup v2)<br/>pins (-P, -U)"]
+        LD["<b>crednotary loader</b><br/>start-up and detach<br/>sweep timer (-s ms) without -P<br/>event printer<br/>quarantine (cgroup v2)<br/>pins (-P, -U, -E)"]
     end
 
     subgraph PR["kernel: BPF programs"]
@@ -133,7 +133,7 @@ flowchart LR
         B2["<b>commit_creds</b> fentry and fexit,<br/>abort_creds fentry<br/>→ verdict on the commit"]
         B3["<b>27 LSM checkpoints</b><br/>capable, file_open, 16 inode hooks,<br/>task_kill, ptrace, 4 task_* hooks, bpf,<br/>task_alloc, bprm_check_security<br/>→ checkpoint()"]
         B4["<b>tp_btf/sys_enter</b><br/>→ cred == real_cred?"]
-        B5["<b>iter/task</b><br/>snapshot and sweep"]
+        B5["<b>iter/task</b> snapshot and sweep,<br/><b>bpf_timer</b> sweep<br/>(syscall program pg_arm)"]
         B6["<b>usermode helpers</b><br/>call_usermodehelper_exec(_async) fentry,<br/>bprm_check_security<br/>→ allowlist"]
     end
 
@@ -142,10 +142,12 @@ flowchart LR
         M3[("<b>umh_allow</b><br/>hash, frozen")]
         M4[("<b>pg_ctl</b><br/>switch")]
         M2[("<b>events</b><br/>ring buffer")]
+        M5[("<b>pg_timer</b><br/>timer, sweep state")]
     end
 
     LD -- "load and attach" --> PR
-    LD -- "run every -s ms" --> B5
+    LD -- "without -P: run every -s ms;<br/>with -P: arm the timer once" --> B5
+    B5 -- "re-arms itself" --> M5
     B1 -- "deposit token" --> M1
     B2 -- "consume token,<br/>update shadow" --> M1
     B3 -- "compare" --> M1
@@ -159,9 +161,9 @@ flowchart LR
 ```
 
 CredNotary has three parts:
-- **The loader** (`src/crednotary.c`), a user-space program that runs as root. It loads and attaches the BPF programs, fills and freezes the helper allowlist, takes the initial snapshot, runs the periodic sweep, prints the events and, in quarantine mode, moves compromised processes into a frozen cgroup. It takes no security decision. The one action it performs on the kernel's behalf is the SIGKILL for tasks found by the sweep, on kernels where BPF cannot send it.
-- **The BPF programs** (`src/crednotary.bpf.c`), 40 on Linux 7.3.1. They decide and enforce inside the kernel, in the context of the task being checked, so enforcement does not wait for the loader. The two iterators are the exception: they run when the loader asks.
-- **The maps.** `shadows` holds the per-task state (4.4), `events` carries the events to the loader, `umh_allow` is the helper allowlist, and `pg_ctl` is the on/off switch that every rule reads first (4.3).
+- **The loader** (`src/crednotary.c`), a user-space program that runs as root. It loads and attaches the BPF programs, fills and freezes the helper allowlist, takes the initial snapshot, runs the periodic sweep (unless the in-kernel timer does, see 4.9), prints the events and, in quarantine mode, moves compromised processes into a frozen cgroup. It takes no security decision. The one action it performs on the kernel's behalf is the SIGKILL for tasks found by the sweep, on kernels where BPF cannot send it.
+- **The BPF programs** (`src/crednotary.bpf.c`), 41 on Linux 7.3.7. They decide and enforce inside the kernel, in the context of the task being checked, so enforcement does not wait for the loader. The two iterators are the exception: they run when the loader asks, while the timer sweep needs the loader only to be armed.
+- **The maps.** `shadows` holds the per-task state (4.4), `events` carries the events to the loader, `umh_allow` is the helper allowlist, `pg_ctl` is the on/off switch that every rule reads first (4.3), and `pg_timer` holds the timer of the in-kernel sweep and its statistics (4.9).
 
 The programs fall into six groups:
 
@@ -171,7 +173,7 @@ The programs fall into six groups:
 | Commit | `fentry`/`fexit` `commit_creds`, `fentry` `abort_creds` | judge every credential install against the token and the shadow |
 | Checkpoints | 27 LSM: `capable`, `file_open`, 16 inode hooks, `task_kill`, `ptrace_access_check`, 4 `task_*` hooks, `bpf`, `task_alloc`, `bprm_check_security` | compare the live cred with the shadow before a sensitive operation: `checkpoint()` |
 | System call entry | `tp_btf/sys_enter` | detect a redirected subjective cred |
-| Iterators | `iter/task` snapshot and sweep | fill the shadows at start-up; recheck every task periodically |
+| Iterators and timer | `iter/task` snapshot and sweep, `bpf_timer` sweep armed by a `syscall` program | fill the shadows at start-up; recheck every task periodically |
 | Usermode helpers | `fentry` `call_usermodehelper_exec` and `call_usermodehelper_exec_async`, plus `bprm_check_security` | let helper threads execute only allowlisted binaries |
 
 On kernels without `task_fix_setgroups` (before 6.1) a `fentry/set_groups` program replaces that hook. The `-DPG_SHADOW_HASH` build adds `lsm/task_free` (see the README).
@@ -184,7 +186,7 @@ The next figure follows a system call from user space and back. Every system cal
 - `execve` reaches both kinds: `bprm_check_security` is a checkpoint, `bprm_committing_creds` a decision hook;
 - `fork` and `clone` reach `task_alloc`.
 
-The decision hooks are checkpoints too, because `authorize()` starts with `checkpoint()`. The sweep is not on this path: the loader runs it from its own context.
+The decision hooks are checkpoints too, because `authorize()` starts with `checkpoint()`. The sweep is not on this path: the loader, or the timer, runs it from its own context.
 
 ```mermaid
 flowchart TB
@@ -202,7 +204,7 @@ flowchart TB
     CP --> R(["back to user space"])
     TA --> R
     FX --> R
-    SW[["iter/task sweep: run by the loader<br/>every -s ms over all tasks"]]:::cn
+    SW[["sweep over all tasks,<br/>every <b>-s</b> ms: run by the loader,<br/>or by the bpf_timer with <b>-P</b>"]]:::cn
 
     classDef cn fill:#dceaf7,stroke:#2c6fad,color:#000
 ```
@@ -216,14 +218,14 @@ flowchart TB
     Q --> C["load: the verifier checks every program"]
     C --> D["fill umh_allow from modprobe, core_pattern and -a,<br/>then BPF_MAP_FREEZE"]
     D --> E["attach all programs, switch still off:<br/>commit_creds only keeps the shadows up to date"]
-    E --> F["-P: pin the links and pg_ctl"]
+    E --> F["-P: pin the links, pg_ctl,<br/>events and pg_timer"]
     F --> G["snapshot: iter/task records a shadow for every task"]
     G --> H["switch on: from here the rules apply"]:::on
-    H --> I["ready: poll the ring buffer,<br/>run the sweep every -s ms"]:::on
+    H --> I["ready: poll the ring buffer;<br/>sweep every -s ms (the loader, or with -P<br/>the timer armed once)"]:::on
     I --> J{"SIGINT, SIGTERM<br/>or -t expired"}
     J -->|"without -P"| K["switch off, then detach every program"]
-    J -->|"with -P"| L["the loader exits, the pinned links stay:<br/>enforcement continues, no sweep, no event output"]:::on
-    L --> M["later: crednotary -U dir<br/>switch off, unpin the links, remove pg_ctl"]
+    J -->|"with -P"| L["the loader exits, the pins stay:<br/>enforcement and the timer sweep continue,<br/>events wait in the ring buffer"]:::on
+    L --> M["later: crednotary -E dir reads the events;<br/>crednotary -U dir: switch off, unpin everything"]
 
     classDef on fill:#dceaf7,stroke:#2c6fad,color:#000
 ```
@@ -237,7 +239,7 @@ Two orderings in this sequence matter.
 - it must be turned off before detaching: at the normal exit of the loader, or with `crednotary -U dir` for a pinned instance;
 - with the switch off no rule fires, and `commit_creds` only updates the shadows.
 
-With `-P dir` the links and the switch are pinned in the BPF filesystem. When the loader exits, the programs keep enforcing, but nothing runs the sweep and nothing prints the events.
+With `-P dir` the links, the switch, the `events` ring buffer and the `pg_timer` map are pinned in the BPF filesystem: 41 pins on Linux 7.3.7 (38 links and three maps). When the loader exits, the programs keep enforcing and, on kernels with the open-coded task iterator (6.7 or later, full build), the timer keeps sweeping. Events stay in the ring buffer, up to its 256 KiB, until `crednotary -E dir` prints them; with a single consumer at a time. Without the timer (`-N`, a compat build or an older kernel) nothing runs the sweep once the loader is gone.
 
 ### 4.4 The shadow
 
@@ -440,9 +442,11 @@ The checkpoints compare `real_cred` only, so the subjective pointer needs its ow
 
 ### 4.9 The sweep
 
-A task that sleeps, or computes in user space without system calls, reaches no checkpoint. For this reason, every `-s` milliseconds (default 1000), the loader runs a second `iter/task` iterator that compares **all** tasks with their shadow.
-- **In `kill` mode:** it kills the task with the `bpf_send_signal_task` kfunc, because the iterator runs in the loader's context, not in the offending task's. Where the kfunc is missing, the loader sends the SIGKILL when it reads the event.
-- **In `quarantine` mode:** the loader reads the event and freezes the process.
+A task that sleeps, or computes in user space without system calls, reaches no checkpoint. For this reason, every `-s` milliseconds (default 1000), all tasks are compared with their shadow. Two mechanisms run the same comparison (`sweep_one()`):
+- **The loader's iterator** (without `-P`, with `-N`, in compat builds and before Linux 6.7): the loader runs a second `iter/task` iterator. If the loader dies, the sweep stops.
+- **The timer** (the default with `-P` on Linux 6.7 or later, or with `-T`): a `syscall` program, run once by the loader, arms a `bpf_timer` whose callback walks all threads with the open-coded task iterator and re-arms itself. After that no process is needed. The timer lives as long as a user reference to `pg_timer` exists, that is a file descriptor or a pin. If an unpinned loader dies, the timer stops with the programs; removing the pin stops it too. The per-task comparison is a global BPF function, because inlined in the callback's loop it exceeds the verifier's limit of one million instructions.
+- **In `kill` mode:** it kills the task with the `bpf_send_signal_task` kfunc (Linux 6.13 or later), because neither the iterator nor the timer runs in the offending task's context. Where the kfunc is missing, the loader sends the SIGKILL when it reads the event; without a loader, the task is only flagged and its checkpoints deny.
+- **In `quarantine` mode:** the loader reads the event and freezes the process. If the loader is gone, the mode is equivalent to `block`: the checkpoints deny, but nobody freezes the process.
 - **Tasks in the middle of a commit:** they are skipped. Between `fentry` and `fexit` of `commit_creds` the shadow already names the new cred, but `real_cred` does not yet. The `committing` flag, set in fentry and cleared in fexit, marks this window.
 - **Tasks already flagged:** they are skipped too, because they have already been reported and their checkpoints already respond.
 - **Subjective cred:** not compared, because a task stopped inside a system call may hold a legitimate override.
@@ -516,20 +520,21 @@ sequenceDiagram
 | `log` | events only |
 | `block` | EPERM at every later checkpoint, exec and fork included |
 | `kill` | like block, plus SIGKILL: from the checkpoint, from `commit_creds`, from `sys_enter` or from the sweep |
-| `quarantine` | in the kernel like block; the loader moves the whole process into a cgroup v2 created frozen (default `/sys/fs/cgroup/crednotary-quarantine`), where it stays stopped and inspectable until an administrator thaws it (`echo 0 > cgroup.freeze`) or kills it |
+| `quarantine` | in the kernel like block; the loader moves the whole process into a cgroup v2 created frozen (default `/sys/fs/cgroup/crednotary-quarantine`), where it stays stopped and inspectable until an administrator thaws it (`echo 0 > cgroup.freeze`) or kills it. This works only while the loader lives, because a BPF program cannot move a task between cgroups; if the loader dies, the mode becomes equivalent to `block` |
 
 The first violation flags the task and emits an event; later ones are enforced silently. Quarantine is asynchronous, because a BPF program cannot move a task between cgroups; in the meantime the task's checkpoints already deny.
 
 ### 4.14 Self-protection
 
 - **Against the compromised task:** in `block`, `kill` and `quarantine` the checkpoints on `task_kill`, `ptrace_access_check` and `bpf` prevent it from killing or tracing the loader and from opening, detaching or replacing BPF objects.
-- **Pins:** with `-P dir` the links are pinned in the BPF filesystem, so protection survives the loader's exit. Removing the pins goes through `inode_unlink`, so it is denied to the compromised task.
+- **Pins:** with `-P dir` the links, the ring buffer and the timer map are pinned in the BPF filesystem, so protection, the timer sweep and the unread events survive the loader's exit. Removing the pins goes through `inode_unlink`, so it is denied to the compromised task.
 - **The `pg_ctl` switch** keeps attach and detach from producing false alarms (4.3).
 
 ### 4.15 Performance
 
 - **Direct loads:** on the hot paths creds are read with direct loads through BTF pointers (`t->real_cred->uid.val`), not with `BPF_CORE_READ`, which calls `bpf_probe_read_kernel` for every field. This cuts the cost of a checkpoint by about four times. The only cred read through a helper that remains copies the supplementary GIDs: the array is a flexible member, and BPF cannot index it directly.
 - **Per-operation hooks** instead of `inode_permission`: see 4.7.
+- **The timer sweep** runs in softirq context. In a KVM guest one pass took about 2 µs with 79 tasks, 99 µs with 1080 and 1.3 ms with 4082, so on a large system the CPU that runs the callback is busy for about a millisecond every period. The effect on the latency of other tasks on that CPU has not been measured.
 
 ## 5. Limitations and ways around CredNotary
 
@@ -551,7 +556,7 @@ flowchart LR
     C --> C3["change fields that are not compared:<br/>keyrings, LSM blobs, groups past the 32nd"] --> CR3["not detected"]:::miss
     D --> D1["be already compromised<br/>when CredNotary loads"] --> DR1["TOFU: the tampered cred<br/>becomes the reference"]:::miss
     D --> D2["kill an unpinned loader<br/>in log mode"] --> DR2["protection gone<br/>(not possible in block/kill)"]:::part
-    D --> D3["act while only the pins<br/>are left, no loader"] --> DR3["no sweep: dormant tasks are seen<br/>only at their next checkpoint"]:::part
+    D --> D3["act while only the pins are left,<br/>no loader, no timer (-N, compat, kernel < 6.7)"] --> DR3["no sweep: dormant tasks are seen<br/>only at their next checkpoint"]:::part
 
     classDef atk fill:#f9dcdc,stroke:#b03a2e,color:#000
     classDef miss fill:#fbe5c8,stroke:#b9770e,color:#000
@@ -573,8 +578,9 @@ flowchart LR
 **Exploiting the life cycle of the defence**
 - **Trust on first use:** a task that is already compromised at load time becomes its own reference.
 - **Loader in `log` mode:** in `log` mode an unpinned loader can be killed by a compromised task.
-- **Sweep tied to the loader:** the sweep runs only while the loader runs; an instance kept alive by the pins alone has no sweep, so a dormant task is seen only at its next checkpoint.
-- **Unordered detach:** if root runs `rm` on the pins, or kills an unpinned loader with SIGKILL, the programs are detached in arbitrary order.
+- **Sweep tied to the loader:** without the in-kernel timer (`-N`, a compat build, or a kernel before 6.7) the sweep runs only while the loader runs; an instance kept alive by the pins alone has no sweep, so a dormant task is seen only at its next checkpoint. With the timer, the sweep survives the loader.
+- **Quarantine tied to the loader:** it needs the loader to move the process into the cgroup; without it the mode is `block`.
+- **Unordered detach:** if root runs `rm` on the pins, or kills an unpinned loader with SIGKILL, the programs are detached in arbitrary order. The timer map is among the pins, so removing it stops the sweep too.
 
 **A property, not a bypass**
 - **Detection at use:** CredNotary sees the tampering at the first checkpoint or at the first sweep, so within 1 s, not at the time of the write. If the task never uses the stolen privileges, the attack has no effect.
@@ -604,7 +610,7 @@ One line per event on stdout:
 | File | Contents |
 |---|---|
 | `src/crednotary.bpf.c` | BPF programs |
-| `src/crednotary.c` | loader: options, allowlist, attach, snapshot, sweep, ring buffer, quarantine, pins |
+| `src/crednotary.c` | loader: options, allowlist, attach, snapshot, sweep, timer arming, ring buffer, `-E` reader, quarantine, pins |
 | `src/crednotary.h` | shared types: modes, events, hooks, reasons, gain bits |
 
 In `crednotary.bpf.c`:
@@ -614,7 +620,7 @@ In `crednotary.bpf.c`:
 - `authorize()`: tokens;
 - `pg_commit_creds` and `pg_commit_creds_exit`: rule 1 and the `committing` flag;
 - `pg_sys_enter`: rule 2b;
-- `pg_sweep`: the sweep;
+- `sweep_one()`: the per-task comparison, shared by `pg_sweep` (the loader's iterator) and `sweep_timer_cb` (the timer); `pg_arm` arms the timer;
 - `pg_snapshot`: the initial snapshot;
 - `pg_task_alloc`: the child's shadow;
 - `pg_umh_*` and `pg_bprm_check`: rule 3;
@@ -627,6 +633,7 @@ The internal `pg_`/`PG_` prefixes come from the project's earlier name.
 - `events`: 256 KiB ring buffer;
 - `umh_allow`: hash, frozen;
 - `umh_scratch`: per-CPU, keeps the UMH key off the stack;
-- `pg_ctl`: the switch.
+- `pg_ctl`: the switch;
+- `pg_timer`: the sweep timer, its period and statistics.
 
-**Programs:** 40 in total, that is 32 LSM, 4 fentry, 1 fexit, 1 tp_btf and 2 iter. With `-P`, 38 links plus `pg_ctl` stay pinned.
+**Programs:** 41 in total, that is 32 LSM, 4 fentry, 1 fexit, 1 tp_btf, 2 iter and 1 syscall (`pg_arm`). With `-P`, 38 links plus `pg_ctl`, `events` and `pg_timer` stay pinned.

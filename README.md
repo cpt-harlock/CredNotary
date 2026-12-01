@@ -15,7 +15,7 @@ An attacker who holds a kernel memory-corruption primitive usually turns it into
 | **G3** | `real_cred` and/or `cred` are redirected to another, privileged cred (DirtyCred style) | pointer mismatch at a checkpoint, or `cred != real_cred` at system call entry |
 | **G4** | `modprobe_path` or `core_pattern` is overwritten so that the kernel runs the attacker's program as root | the usermode-helper thread may only execute binaries from a frozen allowlist |
 
-In `block`, `kill` and `quarantine` mode the first operation that would use the stolen privileges fails with `EPERM`, the task is killed, or it is frozen in a cgroup. The same checkpoints stop a compromised task from killing the loader or detaching the programs, and with `-P` the links stay pinned after the loader exits.
+In `block`, `kill` and `quarantine` mode the first operation that would use the stolen privileges fails with `EPERM`, the task is killed, or it is frozen in a cgroup. The same checkpoints stop a compromised task from killing the loader or detaching the programs, and with `-P` the links stay pinned after the loader exits, and so does the in-kernel sweep (see Usage).
 
 [`docs/design.md`](docs/design.md) explains how the kernel changes credentials, how each attack bypasses that protocol, how the shadow, the tokens, the checkpoints and the sweep work, and what CredNotary does not cover, with diagrams of the architecture and of each attack flow. A PDF version is in [`docs/design.pdf`](docs/design.pdf); `make docs` rebuilds it (needs node and npm).
 
@@ -28,10 +28,11 @@ In `block`, `kill` and `quarantine` mode the first operation that would use the 
 | `CONFIG_DEBUG_INFO_BTF` | CO-RE, BTF-typed programs, direct loads |
 | `CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS` | fentry/fexit |
 | Linux ≥ 6.13 recommended (5.11–6.12: see [Older kernels](#older-kernels)) | the `bpf_send_signal_task` kfunc, used by the sweep in `kill` mode. It is declared `__weak`: on kernels without it loading still succeeds, but the sweep only flags the task, which the checkpoints then deny |
+| Linux ≥ 6.7, full build | the in-kernel sweep (`bpf_timer` and the open-coded task iterator): the default with `-P`. Without it the loader runs the sweep |
 | cgroup v2 mounted | only for `-m quarantine` |
 | bpffs mounted (`/sys/fs/bpf`) | only for `-P` and `-U` |
 
-CredNotary was developed on Linux 7.3.1. The loader must run as root.
+CredNotary was developed on Linux 7.3.1 and rechecked on 7.3.7. The loader must run as root.
 
 ## Building
 
@@ -48,8 +49,9 @@ make                                   # also compat variants, privsim, test hel
 ## Usage
 
 ```
-crednotary [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-P dir]
+crednotary [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T|-N] [-P dir]
 crednotary -U dir
+crednotary -E dir [-t seconds]
 ```
 
 | Option | Effect |
@@ -60,15 +62,21 @@ crednotary -U dir
 | `-s ms` | sweep period (default 1000, `0` turns it off) |
 | `-t s` | exits after `s` seconds |
 | `-v` | also reports legitimate gains (`AUTH_GAIN`) and the duration of each sweep |
-| `-P dir` | pins the links and the on/off switch in `dir` (bpffs) |
+| `-P dir` | pins the links, the on/off switch, the event ring buffer and the sweep timer in `dir` (bpffs): 41 pins on Linux 7.3.7 |
+| `-T` | sweep in the kernel (a `bpf_timer`). It is the default with `-P` on Linux ≥ 6.7 (full build), so that the sweep outlives the loader; `-T` fails where it is not supported |
+| `-N` | sweep run by the loader even with `-P`; it stops when the loader exits |
 | `-U dir` | orderly detach of a pinned instance |
+| `-E dir` | prints the events of a pinned instance, including those produced while no loader was running (one reader at a time) |
 
 ```sh
 crednotary -m log                                   # observe only
 crednotary -m block -P /sys/fs/bpf/crednotary &     # persistent protection
+crednotary -E /sys/fs/bpf/crednotary                # events of the pinned instance
 crednotary -U /sys/fs/bpf/crednotary                # orderly removal
 crednotary -m quarantine                            # freeze instead of kill
 ```
+
+**Without the loader.** With `-P` the checks, the sweep and the stored events survive the loader's exit. Two things need it: `quarantine` mode freezes processes from the loader, so without it the mode behaves like `block`, and on kernels without the timer (compat builds, before 6.7, or `-N`) nothing runs the sweep. The details are in [`docs/design.md`](docs/design.md#43-the-loaders-life-cycle).
 
 The allowlist of usermode helpers starts from the current value of `/proc/sys/kernel/modprobe` and `core_pattern` (if it is a pipe) and is frozen after start-up. Events are printed one per line on stdout:
 
@@ -92,6 +100,7 @@ vm/run.sh tests/smoke.sh                    # environment check
 vm/run.sh tests/crednotary.sh               # attacks x modes, legitimate workloads, quarantine, self-protection
 vm/run.sh bench/bench.sh > bench.log && bench/summarize.py bench.log   # microbenchmarks (KVM only)
 vm/run.sh bench/sweep.sh                    # cost of one sweep pass
+vm/run.sh tests/timer.sh                    # in-kernel sweep: runs without the loader, events read back with -E
 ```
 
 `vm/run.sh` uses a busybox initramfs and keeps the VM offline. The kernel needs the options that `vm/build-kernel.sh` sets (BPF LSM, BTF, fentry, `KALLSYMS_ALL`, 9p); that script builds any kernel.org version with them.
@@ -103,6 +112,7 @@ vm/run.sh bench/sweep.sh                    # cost of one sweep pass
 ```sh
 vm/distro/run.sh tests/distro-provision.sh  # once: workload packages
 vm/distro/run.sh tests/distro-workloads.sh  # sudo, su, PAM, ssh, DynamicUser, rootless Podman, io_uring, gcc
+CN_OPTS=-T vm/distro/run.sh tests/distro-workloads.sh   # the same, with the in-kernel sweep
 ```
 
 ### Older kernels
@@ -131,7 +141,8 @@ Measured in a QEMU/KVM guest on Linux 7.3.1; the scripts above reproduce them.
 
 - **Simulated attacks:** the 11 credential scenarios of `tests/crednotary.sh` and the `modprobe_path` hijack are all detected, and in `block`, `kill` and `quarantine` mode the stolen privileges are never used. The suite gives the same outcomes on 5.11.22, 5.15, 6.2 and 6.8.12.
 - **False positives:** none in the lab workloads, and no event on Debian 13 from boot to shutdown across the workloads listed above.
-- **Overhead:** +54 ns per system call, +24–34% on `stat` and `open`, 2.07× on a `seteuid` pair, fork and exec within noise; one sweep pass costs about 0.5 µs per task.
+- **Linux 7.3.7:** the same suite gives the same 105 outcomes, the overhead is within run-to-run variation of the 7.3.1 numbers, and the Debian 13 workloads, also with `-T`, raise no event.
+- **Overhead:** +54 ns per system call, +24–34% on `stat` and `open`, 2.07× on a `seteuid` pair, fork and exec within noise; one sweep pass costs about 0.5 µs per task with the loader's iterator, and in the in-kernel sweep about 2 µs for 79 tasks, 99 µs for 1080 and 1.3 ms for 4082.
 
 These numbers come from a guest, not from bare metal, and the attacks are simulated end states, not real exploits.
 
