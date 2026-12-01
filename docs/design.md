@@ -162,8 +162,8 @@ flowchart LR
 
 CredNotary has three parts:
 - **The loader** (`src/crednotary.c`), a user-space program that runs as root. It loads and attaches the BPF programs, fills and freezes the helper allowlist, takes the initial snapshot, runs the periodic sweep (unless the in-kernel timer does, see 4.9), prints the events and, in quarantine mode, moves compromised processes into a frozen cgroup. It takes no security decision. The one action it performs on the kernel's behalf is the SIGKILL for tasks found by the sweep, on kernels where BPF cannot send it.
-- **The BPF programs** (`src/crednotary.bpf.c`), 41 on Linux 7.3.7. They decide and enforce inside the kernel, in the context of the task being checked, so enforcement does not wait for the loader. The two iterators are the exception: they run when the loader asks, while the timer sweep needs the loader only to be armed.
-- **The maps.** `shadows` holds the per-task state (4.4), `events` carries the events to the loader, `umh_allow` is the helper allowlist, `pg_ctl` is the on/off switch that every rule reads first (4.3), and `pg_timer` holds the timer of the in-kernel sweep and its statistics (4.9).
+- **The BPF programs** (`src/crednotary.bpf.c`), 42 on Linux 7.3.7 (44 with `-S`). They decide and enforce inside the kernel, in the context of the task being checked, so enforcement does not wait for the loader. The two iterators are the exception: they run when the loader asks, while the timer sweep needs the loader only to be armed.
+- **The maps.** `shadows` holds the per-task state (4.4), `events` carries the events to the loader, `umh_allow` is the helper allowlist, `pg_ctl` is the on/off switch that every rule reads first (4.3), and `pg_timer` holds the timer of the in-kernel sweep and its statistics (4.9). With `-S`, `sealed_ids` and `sealed_inos` list the objects to protect (4.14).
 
 The programs fall into six groups:
 
@@ -530,6 +530,20 @@ The first violation flags the task and emits an event; later ones are enforced s
 - **Pins:** with `-P dir` the links, the ring buffer and the timer map are pinned in the BPF filesystem, so protection, the timer sweep and the unread events survive the loader's exit. Removing the pins goes through `inode_unlink`, so it is denied to the compromised task.
 - **The `pg_ctl` switch** keeps attach and detach from producing false alarms (4.3).
 
+**Seal (`-S`).** The checkpoints above stop a task whose credentials were tampered with, not a root user whose credentials are coherent. An attacker who reaches root by a path CredNotary does not see (a corrupted setuid binary, for example, 5) can then detach the programs. With `-P -S` the loader seals the instance: from then on nobody, root included, can reach it through `bpf()`, the pins or the loader process, **until the next reboot**. There is no unseal, so `-U` and `-E` stop working; the events are read by the loader, which must keep running.
+
+| Route | What is denied | Hook |
+|---|---|---|
+| open a map, program or link of the instance by id | `BPF_MAP_GET_FD_BY_ID`, `BPF_PROG_GET_FD_BY_ID`, `BPF_LINK_GET_FD_BY_ID` on an id in `sealed_ids` | `bpf` |
+| open, rename or remove the pins | `inode_permission` (so `BPF_OBJ_GET`, `ls`, `open`), `unlink`, `rmdir` and `rename` on an inode in `sealed_inos` | `inode_permission`, `inode_unlink`, `inode_rmdir`, `inode_rename` |
+| unmount bpffs | not denied: the loader keeps a descriptor of the pin directory, which keeps the superblock and so the links alive even through `umount -l` | none |
+| kill or trace the loader | any signal, `ptrace_access_check`, and so `/proc/PID/fd` and `pidfd_getfd`, when the target is the loader (`is_loader` in its shadow) | `task_kill`, `ptrace_access_check` |
+| neutralise the denials | a `BPF_MODIFY_RETURN` program, which can attach to any `security_*()` function and force its return value to 0, is refused | `bpf_prog_load` |
+
+The loader fills the two sets, opens the directory and runs a `syscall` program, `pg_seal`, once: it marks the calling task as the loader and sets `pg_ctl[PG_CTL_SEALED]`. Each denial emits a `SEAL_DENIED` event with the hook (`seal_bpf`, `seal_fs`, `seal_task`). The two programs that run on hot paths, `inode_permission` and `bpf_prog_load`, are loaded only with `-S`. The loader also warns if `kernel.modules_disabled`, `kernel.kexec_load_disabled` or `lockdown=integrity` are not set, because a module, a `kexec` or `/dev/mem` would go around the seal. `-S` needs the full build (not the compat variants) and `-P`, and refuses `-t`: if the loader exits, root can detach the pinned links by unmounting bpffs lazily.
+
+The seal is opt-in because it removes the administrator's way out, and because it costs one invocation per path component: in a KVM guest `stat` on an 8-component path went from 1.22x to 1.68x of the baseline, and `open` from 1.35x to 1.56x (one run, 5 rounds, Linux 7.3.7).
+
 ### 4.15 Performance
 
 - **Direct loads:** on the hot paths creds are read with direct loads through BTF pointers (`t->real_cred->uid.val`), not with `BPF_CORE_READ`, which calls `bpf_probe_read_kernel` for every field. This cuts the cost of a checkpoint by about four times. The only cred read through a helper that remains copies the supplementary GIDs: the array is a flexible member, and BPF cannot index it directly.
@@ -549,6 +563,7 @@ flowchart LR
     P --> D["exploit the lifecycle<br/>of the defence"]:::atk
 
     A --> A1["write into the shadows, the token,<br/>.rodata or the pg_ctl switch"] --> AR["CredNotary sees a consistent state:<br/>not detected"]:::miss
+    A --> A2["as root with coherent credentials:<br/>detach, rm the pins, kill the loader"] --> AR2["works without -S;<br/>with -S denied until reboot"]:::part
     B --> B1["corrupt a setuid binary or /etc/passwd<br/>through the page cache"] --> BR["the execve or setuid that follows<br/>carries a valid token: out of scope"]:::miss
     B --> B2["corrupt kernel state other than<br/>creds and helper paths"] --> BR2["outside the model: not detected"]:::miss
     C --> C1["traverse directories with access()<br/>or chdir (no dedicated hook)"] --> CR1["lookups succeed;<br/>opens and execs are still denied"]:::part
@@ -564,6 +579,8 @@ flowchart LR
 ```
 
 **Attacking the defence itself**
+- **Root by a legitimate path:** without `-S`, a root user whose credentials are coherent can detach the programs, remove the pins, kill the loader or unmount bpffs, and no checkpoint fires. With `-S` (4.14) none of these works until reboot; what remains is below.
+- **Around the seal:** a kernel write primitive still reaches the maps directly. A loaded module, a `kexec` into another kernel, `/dev/mem` and similar routes also bypass it; `modules_disabled`, `kexec_load_disabled` and `lockdown=integrity` close them, and the loader warns when they are not set. The OOM killer ends the loader without going through `task_kill`; after that bpffs can be unmounted lazily. I did not test whether other routes, such as a kprobe program with `bpf_override_return`, can change the return value of a `security_*()` function.
 - **Write primitive against the maps:** an attacker who turns the primitive against CredNotary's own maps, shadow, token, `.rodata` or `pg_ctl` switch can alter them, for example to make the shadow say uid 0 or to turn every rule off. Freezing the allowlist protects it only from user space. This limit is shared by every defence that lives in the kernel address space without hardware or hypervisor support, LKRG included.
 
 **Leaving the credentials alone**
@@ -598,8 +615,8 @@ One line per event on stdout:
 
 | Field | Values |
 |---|---|
-| type | `UNAUTH_COMMIT`, `CRED_TAMPER`, `UMH_REQUEST`, `UMH_EXEC_BLOCKED`, `AUTH_GAIN` (only with `-v`) |
-| `hook` | where it was detected: `commit_creds`, `capable`, `file_open`, `bprm_check` (also `bprm_committing_creds`), `task_alloc`, `set*id` (the `task_fix_*` and `capset` decision hooks), `inode`, `task_kill`, `ptrace`, `task_ctl`, `bpf`, `sys_enter`, `sweep`. `UMH_*` events have no `hook` field but `path=` |
+| type | `UNAUTH_COMMIT`, `CRED_TAMPER`, `UMH_REQUEST`, `UMH_EXEC_BLOCKED`, `SEAL_DENIED` (only with `-S`), `AUTH_GAIN` (only with `-v`) |
+| `hook` | where it was detected: `commit_creds`, `capable`, `file_open`, `bprm_check` (also `bprm_committing_creds`), `task_alloc`, `set*id` (the `task_fix_*` and `capset` decision hooks), `inode`, `task_kill`, `ptrace`, `task_ctl`, `bpf`, `sys_enter`, `sweep`, and with `-S` `seal_bpf`, `seal_fs`, `seal_task`. `UMH_*` events have no `hook` field but `path=` |
 | `gain` | `uid`, `gid`, `caps`, `userns_escape`, `id_change` |
 | `reason` | `no_token`, `token_content_changed`, `real_cred_ptr`, `fields`, `cred_redirect` |
 | `ptr_swapped` | 0 = fields, 1 = `real_cred` swapped, 2 = `cred` redirected |
@@ -610,7 +627,7 @@ One line per event on stdout:
 | File | Contents |
 |---|---|
 | `src/crednotary.bpf.c` | BPF programs |
-| `src/crednotary.c` | loader: options, allowlist, attach, snapshot, sweep, timer arming, ring buffer, `-E` reader, quarantine, pins |
+| `src/crednotary.c` | loader: options, allowlist, attach, snapshot, sweep, timer arming, ring buffer, `-E` reader, quarantine, pins, seal |
 | `src/crednotary.h` | shared types: modes, events, hooks, reasons, gain bits |
 
 In `crednotary.bpf.c`:
@@ -633,7 +650,7 @@ The internal `pg_`/`PG_` prefixes come from the project's earlier name.
 - `events`: 256 KiB ring buffer;
 - `umh_allow`: hash, frozen;
 - `umh_scratch`: per-CPU, keeps the UMH key off the stack;
-- `pg_ctl`: the switch;
+- `pg_ctl`: the switch (index 0) and the seal (index 1);
 - `pg_timer`: the sweep timer, its period and statistics.
 
-**Programs:** 41 in total, that is 32 LSM, 4 fentry, 1 fexit, 1 tp_btf, 2 iter and 1 syscall (`pg_arm`). With `-P`, 38 links plus `pg_ctl`, `events` and `pg_timer` stay pinned.
+**Programs:** 42 in total on Linux 7.3.7, that is 32 LSM, 4 fentry, 1 fexit, 1 tp_btf, 2 iter and 2 syscall (`pg_arm`, `pg_seal`). With `-S`, two more LSM programs (`inode_permission`, `bpf_prog_load`) are loaded. With `-P`, 38 links plus `pg_ctl`, `events` and `pg_timer` stay pinned (40 links, 43 pins with `-S`).

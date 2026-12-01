@@ -49,7 +49,7 @@ make                                   # also compat variants, privsim, test hel
 ## Usage
 
 ```
-crednotary [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T|-N] [-P dir]
+crednotary [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T|-N] [-P dir [-S]]
 crednotary -U dir
 crednotary -E dir [-t seconds]
 ```
@@ -65,6 +65,7 @@ crednotary -E dir [-t seconds]
 | `-P dir` | pins the links, the on/off switch, the event ring buffer and the sweep timer in `dir` (bpffs): 41 pins on Linux 7.3.7 |
 | `-T` | sweep in the kernel (a `bpf_timer`). It is the default with `-P` on Linux ≥ 6.7 (full build), so that the sweep outlives the loader; `-T` fails where it is not supported |
 | `-N` | sweep run by the loader even with `-P`; it stops when the loader exits |
+| `-S` | seals the instance (needs `-P`; the loader must keep running, so no `-t`): until reboot, not even root can detach it, open its maps, programs or links, remove its pins, or signal or trace its loader. There is no unseal, so `-U` and `-E` stop working. Costs about 45 ns per path component; see [`docs/design.md`](docs/design.md#414-self-protection) |
 | `-U dir` | orderly detach of a pinned instance |
 | `-E dir` | prints the events of a pinned instance, including those produced while no loader was running (one reader at a time) |
 
@@ -73,8 +74,11 @@ crednotary -m log                                   # observe only
 crednotary -m block -P /sys/fs/bpf/crednotary &     # persistent protection
 crednotary -E /sys/fs/bpf/crednotary                # events of the pinned instance
 crednotary -U /sys/fs/bpf/crednotary                # orderly removal
+crednotary -m block -P /sys/fs/bpf/crednotary -S &   # sealed: only a reboot removes it
 crednotary -m quarantine                            # freeze instead of kill
 ```
+
+**Root.** Without `-S` a root user with coherent credentials, who reached root by a path CredNotary does not see, can detach the programs or remove the pins. `-S` closes those routes until reboot; combine it with `kernel.modules_disabled=1`, `kernel.kexec_load_disabled=1` and `lockdown=integrity`, which the loader checks and warns about.
 
 **Without the loader.** With `-P` the checks, the sweep and the stored events survive the loader's exit. Two things need it: `quarantine` mode freezes processes from the loader, so without it the mode behaves like `block`, and on kernels without the timer (compat builds, before 6.7, or `-N`) nothing runs the sweep. The details are in [`docs/design.md`](docs/design.md#43-the-loaders-life-cycle).
 
@@ -101,6 +105,8 @@ vm/run.sh tests/crednotary.sh               # attacks x modes, legitimate worklo
 vm/run.sh bench/bench.sh > bench.log && bench/summarize.py bench.log   # microbenchmarks (KVM only)
 vm/run.sh bench/sweep.sh                    # cost of one sweep pass
 vm/run.sh tests/timer.sh                    # in-kernel sweep: runs without the loader, events read back with -E
+vm/run.sh tests/seal.sh                     # -S: root, with coherent credentials, against a sealed instance (ends with a VM that cannot unseal)
+vm/run.sh bench/seal-bench.sh > seal.log && bench/summarize.py seal.log   # cost of -S
 ```
 
 `vm/run.sh` uses a busybox initramfs and keeps the VM offline. The kernel needs the options that `vm/build-kernel.sh` sets (BPF LSM, BTF, fentry, `KALLSYMS_ALL`, 9p); that script builds any kernel.org version with them.
