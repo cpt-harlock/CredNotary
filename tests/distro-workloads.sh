@@ -44,5 +44,6 @@ echo "RESULT events: $(grep -cE 'UNAUTH_COMMIT|CRED_TAMPER|UMH_' $LOG)"
 # denominators for the false-positive rate
 echo "RESULT authorized transitions with a gain (AUTH_GAIN): $(grep -c AUTH_GAIN $LOG)"
 echo "RESULT distinct processes with AUTH_GAIN: $(grep AUTH_GAIN $LOG | sed 's/.* comm=\([^ ]*\).*/\1/' | sort | uniq -c | sort -rn | head -15 | tr '\n' ';')"
+echo "RESULT in-kernel sweep: $(grep 'timer sweep' $LOG | tail -1)"
 echo "RESULT sweeps run: $(grep -c 'sweep [0-9]* us' $LOG)"
 echo "RESULT uptime (s) at the end of the workloads: $(cut -d' ' -f1 /proc/uptime)"

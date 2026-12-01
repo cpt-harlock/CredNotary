@@ -1,6 +1,6 @@
 #!/bin/sh
 B=/mnt/host/build
-for n in 0 1000; do
+for n in 0 1000 4000; do
 	pids=""; i=0
 	while [ $i -lt $n ]; do sleep 600 & pids="$pids $!"; i=$((i+1)); done
 	$B/crednotary -m log -v -T -s 200 -t 4 > /tmp/pg.log 2>&1

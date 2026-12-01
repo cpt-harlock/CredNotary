@@ -25,6 +25,7 @@ fi
 echo "[run.sh] accel: $ACCEL"
 
 APPEND="console=ttyS0 root=/dev/vda1 rw systemd.firstboot=off lsm=landlock,lockdown,yama,integrity,bpf panic=-1 loglevel=4"
+[ -n "${CN_OPTS:-}" ] && APPEND="$APPEND cn_opts=$CN_OPTS"   # e.g. CN_OPTS=-T
 [ $# -gt 0 ] && APPEND="$APPEND run=$1"
 
 exec qemu-system-x86_64 $ACCEL -smp "${SMP:-4}" -m "${MEM:-4G}" \

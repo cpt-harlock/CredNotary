@@ -15,6 +15,9 @@ U=/newroot/etc/systemd/system
 cp /host/build/crednotary /newroot/usr/local/sbin/crednotary
 cp /host/vm/distro/crednotary-boot.service /host/vm/distro/lab-run.service $U/
 mkdir -p $U/sysinit.target.wants $U/multi-user.target.wants
+# extra loader options from the kernel command line (cn_opts=-T,-s,200), e.g. to test -T
+OPTS=$(sed -n 's/.*cn_opts=\([^ ]*\).*/\1/p' /proc/cmdline | tr ',' ' ')
+[ -n "$OPTS" ] && sed -i "s|crednotary -m log -v|crednotary -m log -v $OPTS|" $U/crednotary-boot.service
 ln -sf ../crednotary-boot.service $U/sysinit.target.wants/crednotary-boot.service
 ln -sf ../lab-run.service $U/multi-user.target.wants/lab-run.service
 echo "[distro-init] crednotary and units installed, switch_root"
