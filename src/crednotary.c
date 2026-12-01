@@ -254,6 +254,61 @@ static int run_iter(struct bpf_link *link)
 	return 0;
 }
 
+#ifndef PG_COMPAT
+/* Mirror of struct sweep_state in crednotary.bpf.c (the bpf_timer is opaque here) */
+struct sweep_state {
+	__u64 timer[2];
+	__u64 period_ns, passes, last_ns, last_tasks;
+	__u32 stop, pad;
+};
+
+/* In-kernel sweep (-T): arm the bpf_timer; from then on it runs without the loader */
+static int arm_timer(struct crednotary_bpf *skel, int period_ms)
+{
+	struct sweep_state st;
+	__u32 zero = 0;
+	LIBBPF_OPTS(bpf_test_run_opts, topts);
+	int err;
+
+	memset(&st, 0, sizeof(st));
+	st.period_ns = (__u64)period_ms * 1000000ULL;
+	err = bpf_map_update_elem(bpf_map__fd(skel->maps.pg_timer), &zero, &st, BPF_ANY);
+	if (err)
+		return -errno;
+	err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.pg_arm), &topts);
+	if (err)
+		return -errno;
+	return topts.retval;
+}
+
+static void show_timer(struct crednotary_bpf *skel)
+{
+	struct sweep_state st;
+	__u32 zero = 0;
+
+	if (!bpf_map_lookup_elem(bpf_map__fd(skel->maps.pg_timer), &zero, &st))
+		printf("[crednotary] timer sweep passes=%llu tasks=%llu last=%llu us\n",
+		       (unsigned long long)st.passes, (unsigned long long)st.last_tasks,
+		       (unsigned long long)st.last_ns / 1000);
+}
+
+static void stop_timer(struct crednotary_bpf *skel)
+{
+	struct sweep_state st;
+	__u32 zero = 0;
+
+	if (!bpf_map_lookup_elem(bpf_map__fd(skel->maps.pg_timer), &zero, &st)) {
+		st.stop = 1;
+		bpf_map_update_elem(bpf_map__fd(skel->maps.pg_timer), &zero, &st, BPF_EXIST);
+	}
+}
+#else
+/* the in-kernel sweep needs bpf_timer and the task iterator kfuncs (not in compat builds) */
+static int arm_timer(struct crednotary_bpf *skel, int period_ms) { return -ENOTSUP; }
+static void show_timer(struct crednotary_bpf *skel) { }
+static void stop_timer(struct crednotary_bpf *skel) { }
+#endif
+
 static long long now_us(void)
 {
 	struct timespec ts;
@@ -291,7 +346,7 @@ static int set_enabled(int ctl_fd, __u32 on)
 }
 
 /* Pins on bpffs all the links attached by the skeleton, and the pg_ctl switch */
-static int pin_links(struct crednotary_bpf *skel, const char *dir)
+static int pin_links(struct crednotary_bpf *skel, const char *dir, bool timer)
 {
 	const struct bpf_object_skeleton *sk = skel->skeleton;
 	char path[256];
@@ -316,6 +371,16 @@ static int pin_links(struct crednotary_bpf *skel, const char *dir)
 		fprintf(stderr, "crednotary: pin %s: %s\n", path, strerror(errno));
 		return -errno;
 	}
+#ifndef PG_COMPAT
+	if (timer) {
+		/* the in-kernel sweep lives while a user reference to this map exists */
+		snprintf(path, sizeof(path), "%s/pg_timer", dir);
+		if (bpf_map__pin(skel->maps.pg_timer, path)) {
+			fprintf(stderr, "crednotary: pin %s: %s\n", path, strerror(errno));
+			return -errno;
+		}
+	}
+#endif
 	printf("[crednotary] links pinned in %s\n", dir);
 	return 0;
 }
@@ -426,10 +491,10 @@ int main(int argc, char **argv)
 	int nextra = 0, opt, err, timeout = 0, sweep_ms = 1000;
 	struct bpf_link *sweep = NULL;
 	long long next_sweep;
-	bool verbose = false;
+	bool verbose = false, ktimer = false;
 	time_t start;
 
-	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:h")) != -1) {
+	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:Th")) != -1) {
 		switch (opt) {
 		case 'm':
 			if (!strcmp(optarg, "log"))
@@ -469,6 +534,9 @@ int main(int argc, char **argv)
 			break;
 		case 'U':
 			return unpin_all(optarg);
+		case 'T':
+			ktimer = true;
+			break;
 		default:
 			usage(argv[0]);
 		}
@@ -523,7 +591,7 @@ int main(int argc, char **argv)
 		goto out;
 	}
 	if (pin_dir) {
-		err = pin_links(skel, pin_dir);
+		err = pin_links(skel, pin_dir, ktimer);
 		if (err)
 			goto out;
 	}
@@ -550,7 +618,15 @@ int main(int argc, char **argv)
 	       quarantine_dir ? "quarantine" : "block");
 	fflush(stdout);
 
-	if (sweep_ms > 0) {
+	if (ktimer && sweep_ms > 0) {
+		err = arm_timer(skel, sweep_ms);
+		if (err) {
+			fprintf(stderr, "crednotary: in-kernel sweep failed: %d\n", err);
+			goto out;
+		}
+		printf("[crednotary] in-kernel sweep every %d ms\n", sweep_ms);
+		fflush(stdout);
+	} else if (sweep_ms > 0) {
 		sweep = bpf_program__attach_iter(skel->progs.pg_sweep, NULL);
 		if (!sweep) {
 			err = -errno;
@@ -574,10 +650,16 @@ int main(int argc, char **argv)
 				printf("[crednotary] sweep %lld us\n", now_us() - t0);
 			next_sweep = now_ms() + sweep_ms;
 		}
+		if (ktimer && verbose && now_ms() >= next_sweep) {
+			show_timer(skel);
+			next_sweep = now_ms() + sweep_ms;
+		}
 		if (timeout && time(NULL) - start >= timeout)
 			break;
 	}
 out:
+	if (ktimer && !pin_dir)
+		stop_timer(skel);
 	bpf_link__destroy(sweep);
 	ring_buffer__free(rb);
 	/* without pins the links go away with the process: turn the switch off first */

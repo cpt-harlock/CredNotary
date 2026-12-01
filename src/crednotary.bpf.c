@@ -901,16 +901,21 @@ extern int bpf_send_signal_task(struct task_struct *task, int sig,
 #endif
 
 /*
- * Run by the loader every -s milliseconds: compares the real_cred of every
- * task with its shadow, even if the task reaches no checkpoint (sleeping
- * tasks, or tasks in user space without system calls). task->cred is not
- * compared: a task stopped inside a system call may hold a legitimate
- * override_creds.
+ * Compares the real_cred of one task with its shadow, even if the task reaches
+ * no checkpoint (sleeping tasks, or tasks in user space without system calls).
+ * task->cred is not compared: a task stopped inside a system call may hold a
+ * legitimate override_creds.
  */
-SEC("iter/task")
-int pg_sweep(struct bpf_iter__task *ctx)
+#ifdef PG_COMPAT
+static __always_inline int sweep_one(struct task_struct *t)
+#else
+/*
+ * A global function: the verifier checks it once, not once per iteration of
+ * the timer's task loop (which exceeds the 1M-instruction limit when inlined).
+ */
+__noinline int sweep_one(struct task_struct *t __arg_trusted __arg_nullable)
+#endif
 {
-	struct task_struct *t = ctx->task;
 	const struct cred *rc;
 	struct credv cur;
 	struct shadow *s;
@@ -938,6 +943,89 @@ int pg_sweep(struct bpf_iter__task *ctx)
 #endif
 	return 0;
 }
+
+/* Run by the loader every -s milliseconds (iterator form of the sweep) */
+SEC("iter/task")
+int pg_sweep(struct bpf_iter__task *ctx)
+{
+	sweep_one(ctx->task);
+	return 0;
+}
+
+#ifndef PG_COMPAT
+/*
+ * In-kernel sweep (no loader needed): a bpf_timer that re-arms itself and
+ * walks all threads with the open-coded task iterator (Linux >= 6.7).
+ */
+extern int bpf_iter_task_new(struct bpf_iter_task *it, struct task_struct *task,
+			     unsigned int flags) __weak __ksym;
+extern struct task_struct *bpf_iter_task_next(struct bpf_iter_task *it) __weak __ksym;
+extern void bpf_iter_task_destroy(struct bpf_iter_task *it) __weak __ksym;
+extern struct task_struct *bpf_task_acquire(struct task_struct *p) __ksym;
+extern void bpf_task_release(struct task_struct *p) __ksym;
+
+#define CLOCK_MONOTONIC 1
+
+struct sweep_state {
+	struct bpf_timer timer;
+	__u64 period_ns;	/* set by the loader before arming */
+	__u64 passes;		/* statistics, read by the loader */
+	__u64 last_ns;		/* duration of the last pass */
+	__u64 last_tasks;
+	__u32 stop;		/* 1: do not re-arm */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct sweep_state);
+} pg_timer SEC(".maps");
+
+static int sweep_timer_cb(void *map, int *key, struct sweep_state *st)
+{
+	struct task_struct *t;
+	struct bpf_iter_task it;
+	__u64 t0 = bpf_ktime_get_ns(), n = 0;
+
+	if (bpf_ksym_exists(bpf_iter_task_new)) {
+		bpf_iter_task_new(&it, NULL, BPF_TASK_ITER_ALL_THREADS);
+		while ((t = bpf_iter_task_next(&it))) {
+			struct task_struct *a = bpf_task_acquire(t);
+
+			if (a) {
+				sweep_one(a);
+				bpf_task_release(a);
+			}
+			n++;
+		}
+		bpf_iter_task_destroy(&it);
+	}
+	st->passes++;
+	st->last_tasks = n;
+	st->last_ns = bpf_ktime_get_ns() - t0;
+	if (!st->stop)
+		bpf_timer_start(&st->timer, st->period_ns, 0);
+	return 0;
+}
+
+/* BPF_PROG_TEST_RUN once from the loader: arms the timer. It then keeps running without it. */
+SEC("syscall")
+int pg_arm(void *ctx)
+{
+	__u32 zero = 0;
+	struct sweep_state *st = bpf_map_lookup_elem(&pg_timer, &zero);
+
+	if (!st || !st->period_ns)
+		return -1;
+	st->stop = 0;
+	if (bpf_timer_init(&st->timer, &pg_timer, CLOCK_MONOTONIC))
+		return -2;
+	if (bpf_timer_set_callback(&st->timer, sweep_timer_cb))
+		return -3;
+	return bpf_timer_start(&st->timer, st->period_ns, 0) ? -4 : 0;
+}
+#endif
 
 /* ---------------- initial snapshot of all tasks --------------------------- */
 

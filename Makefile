@@ -55,7 +55,7 @@ $(BUILD)/obj/$(1)/crednotary.skel.h: $(BUILD)/obj/$(1)/crednotary.bpf.o
 	$$(BPFTOOL) gen skeleton $$< name crednotary_bpf > $$@
 
 $(BUILD)/crednotary-$(1): src/crednotary.c src/crednotary.h $(BUILD)/obj/$(1)/crednotary.skel.h
-	$$(CC) $$(CFLAGS) -I$$(BUILD)/obj/$(1) $$< -o $$@ $$(LDLIBS)
+	$$(CC) $$(CFLAGS) $(CN_DEFS_$(1)) -I$$(BUILD)/obj/$(1) $$< -o $$@ $$(LDLIBS)
 endef
 $(foreach v,$(CN_VARIANTS),$(eval $(call CN_RULES,$(v))))
 
