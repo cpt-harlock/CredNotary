@@ -76,6 +76,7 @@ char LICENSE[] SEC("license") = "GPL";
 
 const volatile __u32 pg_mode = PG_MODE_LOG;
 const volatile bool pg_verbose = false;
+const volatile bool pg_seal_cfg = false;	/* -S: the seal programs are loaded and the seal checks compiled in */
 
 /* typeless ksym: only its address is needed, to recognise the initial namespace */
 extern const void init_user_ns __ksym;
@@ -103,6 +104,7 @@ struct shadow {
 	__u8 is_umh;		/* usermode-helper thread waiting to exec */
 	__u8 cred_redirect;	/* task->cred != real_cred seen at a system call */
 	__u8 committing;	/* inside commit_creds: shadow already updated, real_cred not yet */
+	__u8 is_loader;		/* -S: the sealed loader (not killable, not traceable) */
 	__u64 auth_groups;	/* set_groups token (kernels without task_fix_setgroups) */
 };
 
@@ -162,7 +164,7 @@ struct {
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, 2);		/* [PG_CTL_ENABLED] the switch, [PG_CTL_SEALED] -S */
 	__type(key, __u32);
 	__type(value, __u32);
 } pg_ctl SEC(".maps");
@@ -653,6 +655,114 @@ int BPF_PROG(pg_file_open, struct file *file, int ret)
 	return checkpoint(PG_H_FILE_OPEN);
 }
 
+
+#ifndef PG_COMPAT
+/* -S: ids of the maps, programs and links of this instance, and inodes of its pins */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct pg_id_key);
+	__type(value, __u8);
+} sealed_ids SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct pg_ino_key);
+	__type(value, __u8);
+} sealed_inos SEC(".maps");
+
+#define BPF_FS_MAGIC	0xcafe4a11
+
+static __always_inline bool pg_sealed(void)
+{
+	__u32 k = PG_CTL_SEALED, *v;
+
+	if (!pg_seal_cfg)
+		return false;
+	v = bpf_map_lookup_elem(&pg_ctl, &k);
+	return v && *v;
+}
+
+static __always_inline bool sealed_ino(struct inode *i)
+{
+	struct pg_ino_key k = {};
+
+	if (!i)
+		return false;
+	k.dev = i->i_sb->s_dev;
+	k.ino = i->i_ino;
+	return bpf_map_lookup_elem(&sealed_inos, &k) != NULL;
+}
+
+static __always_inline void seal_deny(__u32 hook)
+{
+	emit(PG_EV_SEAL_DENIED, hook, bpf_get_current_task_btf(), NULL, NULL, NULL, 0,
+	     -EPERM, 0, NULL, 0);
+}
+
+/* Namespace operations on the pins: unlink, rmdir, rename (also as a target) */
+static __always_inline int seal_check_ns(struct inode *dir, struct dentry *dentry)
+{
+	if (!pg_sealed() || dir->i_sb->s_magic != BPF_FS_MAGIC)
+		return 0;
+	if (sealed_ino(dir) || sealed_ino(dentry ? dentry->d_inode : NULL)) {
+		seal_deny(PG_H_SEAL_FS);
+		return -EPERM;
+	}
+	return 0;
+}
+
+/* The loader of a sealed instance: no signals, no ptrace (so no /proc/PID/fd, no pidfd_getfd) */
+static __always_inline int seal_check_loader(struct task_struct *t)
+{
+	struct shadow *s;
+
+	if (!pg_sealed())
+		return 0;
+	s = peek_shadow(t);
+	if (s && s->is_loader) {
+		seal_deny(PG_H_SEAL_TASK);
+		return -EPERM;
+	}
+	return 0;
+}
+
+/* BPF_*_GET_FD_BY_ID on one of our objects (maps, programs, links) */
+static __always_inline int seal_check_bpf(int cmd, union bpf_attr *attr)
+{
+	struct pg_id_key k = {};
+
+	if (!pg_sealed())
+		return 0;
+	switch (cmd) {
+	case BPF_MAP_GET_FD_BY_ID:
+		k.kind = PG_OBJ_MAP;
+		k.id = attr->map_id;
+		break;
+	case BPF_PROG_GET_FD_BY_ID:
+		k.kind = PG_OBJ_PROG;
+		k.id = attr->prog_id;
+		break;
+	case BPF_LINK_GET_FD_BY_ID:
+		k.kind = PG_OBJ_LINK;
+		k.id = attr->link_id;
+		break;
+	default:
+		return 0;
+	}
+	if (bpf_map_lookup_elem(&sealed_ids, &k)) {
+		seal_deny(PG_H_SEAL_BPF);
+		return -EPERM;
+	}
+	return 0;
+}
+#else
+static __always_inline int seal_check_ns(struct inode *dir, struct dentry *dentry) { return 0; }
+static __always_inline int seal_check_loader(struct task_struct *t) { return 0; }
+static __always_inline int seal_check_bpf(int cmd, union bpf_attr *attr) { return 0; }
+#endif
+
 /*
  * Additional checkpoints: operations whose permission check compares the
  * uid/capabilities of the current cred directly, without going through
@@ -677,13 +787,9 @@ int BPF_PROG(pg_inode_##name, __VA_ARGS__, int ret)			\
 
 PG_INODE_OP(create, struct inode *dir, struct dentry *dentry, umode_t mode)
 PG_INODE_OP(link, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
-PG_INODE_OP(unlink, struct inode *dir, struct dentry *dentry)
 PG_INODE_OP(symlink, struct inode *dir, struct dentry *dentry, const char *old_name)
 PG_INODE_OP(mkdir, struct inode *dir, struct dentry *dentry, umode_t mode)
-PG_INODE_OP(rmdir, struct inode *dir, struct dentry *dentry)
 PG_INODE_OP(mknod, struct inode *dir, struct dentry *dentry, umode_t mode, dev_t dev)
-PG_INODE_OP(rename, struct inode *old_dir, struct dentry *old_dentry,
-	    struct inode *new_dir, struct dentry *new_dentry)
 PG_INODE_OP(setxattr, struct mnt_idmap *idmap, struct dentry *dentry, const char *name,
 	    const void *value, size_t size, int flags)
 PG_INODE_OP(removexattr, struct mnt_idmap *idmap, struct dentry *dentry, const char *name)
@@ -694,6 +800,38 @@ PG_INODE_OP(readlink, struct dentry *dentry)
 PG_INODE_OP(getxattr, struct dentry *dentry, const char *name)
 PG_INODE_OP(listxattr, struct dentry *dentry)
 PG_INODE_OP(get_acl, struct mnt_idmap *idmap, struct dentry *dentry, const char *acl_name)
+
+/* unlink, rmdir and rename also protect the pins of a sealed instance (-S) */
+SEC("lsm/inode_unlink")
+int BPF_PROG(pg_inode_unlink, struct inode *dir, struct dentry *dentry, int ret)
+{
+	if (PG_PREV(ret))
+		return ret;
+	if (seal_check_ns(dir, dentry))
+		return -EPERM;
+	return checkpoint(PG_H_INODE);
+}
+
+SEC("lsm/inode_rmdir")
+int BPF_PROG(pg_inode_rmdir, struct inode *dir, struct dentry *dentry, int ret)
+{
+	if (PG_PREV(ret))
+		return ret;
+	if (seal_check_ns(dir, dentry))
+		return -EPERM;
+	return checkpoint(PG_H_INODE);
+}
+
+SEC("lsm/inode_rename")
+int BPF_PROG(pg_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
+	     struct inode *new_dir, struct dentry *new_dentry, int ret)
+{
+	if (PG_PREV(ret))
+		return ret;
+	if (seal_check_ns(old_dir, old_dentry) || seal_check_ns(new_dir, new_dentry))
+		return -EPERM;
+	return checkpoint(PG_H_INODE);
+}
 
 SEC("lsm/inode_setattr")
 int BPF_PROG(pg_inode_setattr, struct mnt_idmap *idmap, struct dentry *dentry,
@@ -710,6 +848,8 @@ int BPF_PROG(pg_task_kill, struct task_struct *p, struct kernel_siginfo *info,
 {
 	if (PG_PREV(ret))
 		return ret;
+	if (seal_check_loader(p))
+		return -EPERM;
 	return checkpoint(PG_H_SIGNAL);
 }
 
@@ -718,6 +858,8 @@ int BPF_PROG(pg_ptrace_access, struct task_struct *child, unsigned int mode, int
 {
 	if (PG_PREV(ret))
 		return ret;
+	if (seal_check_loader(child))
+		return -EPERM;
 	return checkpoint(PG_H_PTRACE);
 }
 
@@ -759,8 +901,67 @@ int BPF_PROG(pg_bpf, int cmd, union bpf_attr *attr, unsigned int size, bool kern
 {
 	if (PG_PREV(ret))
 		return ret;
+	if (seal_check_bpf(cmd, attr))
+		return -EPERM;
 	return checkpoint(PG_H_BPF);
 }
+
+#ifndef PG_COMPAT
+/*
+ * -S: inode_permission is what BPF_OBJ_GET (and any open or lookup) runs on a
+ * pinned object. It fires for every path component on the system, so the
+ * program is loaded only with -S, and the cheapest test (the superblock
+ * magic) comes first.
+ */
+SEC("lsm/inode_permission")
+int BPF_PROG(pg_inode_permission, struct inode *inode, int mask, int ret)
+{
+	if (ret)
+		return ret;
+	if (inode->i_sb->s_magic != BPF_FS_MAGIC || !pg_sealed())
+		return 0;
+	if (sealed_ino(inode)) {
+		seal_deny(PG_H_SEAL_FS);
+		return -EPERM;
+	}
+	return 0;
+}
+
+/*
+ * -S: a BPF_MODIFY_RETURN program can attach to any security_*() function and
+ * force its return value to 0, which would neutralise every denial above.
+ */
+SEC("lsm/bpf_prog_load")
+int BPF_PROG(pg_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr,
+	     struct bpf_token *token, bool kernel, int ret)
+{
+	if (ret)
+		return ret;
+	if (pg_sealed() && prog->expected_attach_type == BPF_MODIFY_RETURN) {
+		seal_deny(PG_H_SEAL_BPF);
+		return -EPERM;
+	}
+	return 0;
+}
+
+/*
+ * Run once by the loader, from its own context, when it has filled sealed_ids
+ * and sealed_inos: marks the calling task as the loader and turns the seal on.
+ * Nothing turns it off: after this, only a reboot removes the instance.
+ */
+SEC("syscall")
+int pg_seal(void *ctx)
+{
+	struct task_struct *t = bpf_get_current_task_btf();
+	struct shadow *s = get_shadow(t);
+	__u32 k = PG_CTL_SEALED, one = 1;
+
+	if (!s)
+		return -1;
+	s->is_loader = 1;
+	return bpf_map_update_elem(&pg_ctl, &k, &one, BPF_ANY);
+}
+#endif
 
 /*
  * Redirected subjective cred: at system call entry task->cred always equals

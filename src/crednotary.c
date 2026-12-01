@@ -14,6 +14,7 @@
  * the ring-buffer events, one line per event.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -45,6 +46,7 @@ static const char *ev_name(unsigned int t)
 	case PG_EV_UMH_EXEC_BLOCKED:	return "UMH_EXEC_BLOCKED";
 	case PG_EV_UMH_REQUEST:		return "UMH_REQUEST";
 	case PG_EV_AUTH_GAIN:		return "AUTH_GAIN";
+	case PG_EV_SEAL_DENIED:		return "SEAL_DENIED";
 	}
 	return "?";
 }
@@ -66,6 +68,9 @@ static const char *hook_name(unsigned int h)
 	case PG_H_BPF:		return "bpf";
 	case PG_H_SYSCALL:	return "sys_enter";
 	case PG_H_SWEEP:	return "sweep";
+	case PG_H_SEAL_BPF:	return "seal_bpf";
+	case PG_H_SEAL_FS:	return "seal_fs";
+	case PG_H_SEAL_TASK:	return "seal_task";
 	}
 	return "?";
 }
@@ -178,6 +183,11 @@ static int on_event(void *ctx, void *data, size_t len)
 		       ev_name(e->type), hook_name(e->hook), e->pid, e->ppid, e->comm,
 		       e->uid, e->euid, e->shadow_uid, e->shadow_euid, e->ptr_mismatch, g,
 		       reason_name(e->reason), a);
+		break;
+	case PG_EV_SEAL_DENIED:
+		printf("[crednotary] %s hook=%s pid=%u ppid=%u comm=%s uid=%u euid=%u action=%s\n",
+		       ev_name(e->type), hook_name(e->hook), e->pid, e->ppid, e->comm,
+		       e->uid, e->euid, a);
 		break;
 	case PG_EV_UMH_EXEC_BLOCKED:
 	case PG_EV_UMH_REQUEST:
@@ -440,6 +450,154 @@ static int unpin_all(const char *dir)
 }
 
 /*
+ * -S (seal): from now on nobody, root included, can reach this instance
+ * through the bpf() system call, the pins or the loader process, until the
+ * next reboot. The loader fills the sets of protected ids and inodes, keeps a
+ * descriptor of the pin directory (it keeps the bpffs superblock, and so the
+ * pinned links, alive even if root unmounts it) and runs pg_seal, which marks
+ * the loader and turns the seal on.
+ */
+#ifndef PG_COMPAT
+#include <sys/sysmacros.h>
+
+static int sealed_dirfd = -1;
+
+static int seal_add_id(struct crednotary_bpf *skel, __u32 kind, int fd)
+{
+	struct pg_id_key k = { .kind = kind };
+	unsigned char one = 1;
+	__u32 len, id;
+	union {
+		struct bpf_map_info m;
+		struct bpf_prog_info p;
+		struct bpf_link_info l;
+	} info;
+
+	if (fd < 0)
+		return 0;
+	memset(&info, 0, sizeof(info));
+	len = sizeof(info);
+	if (kind == PG_OBJ_MAP) {
+		len = sizeof(info.m);
+		if (bpf_obj_get_info_by_fd(fd, &info.m, &len))
+			return -errno;
+		id = info.m.id;
+	} else if (kind == PG_OBJ_PROG) {
+		len = sizeof(info.p);
+		if (bpf_obj_get_info_by_fd(fd, &info.p, &len))
+			return -errno;
+		id = info.p.id;
+	} else {
+		len = sizeof(info.l);
+		if (bpf_obj_get_info_by_fd(fd, &info.l, &len))
+			return -errno;
+		id = info.l.id;
+	}
+	k.id = id;
+	return bpf_map__update_elem(skel->maps.sealed_ids, &k, sizeof(k), &one, sizeof(one), BPF_ANY) ?
+	       -errno : 0;
+}
+
+static int seal_add_ino(struct crednotary_bpf *skel, const char *path)
+{
+	struct pg_ino_key k = {};
+	unsigned char one = 1;
+	struct stat st;
+
+	if (stat(path, &st))
+		return -errno;
+	k.dev = (major(st.st_dev) << 20) | minor(st.st_dev);	/* kernel dev_t */
+	k.ino = st.st_ino;
+	return bpf_map__update_elem(skel->maps.sealed_inos, &k, sizeof(k), &one, sizeof(one), BPF_ANY) ?
+	       -errno : 0;
+}
+
+static void seal_warn(const char *file, const char *want, const char *what)
+{
+	char buf[128] = {};
+	FILE *f = fopen(file, "r");
+
+	if (f) {
+		if (!fgets(buf, sizeof(buf), f))
+			buf[0] = 0;
+		fclose(f);
+	}
+	if (!strstr(buf, want))
+		fprintf(stderr, "crednotary: warning: %s (%s)\n", what, file);
+}
+
+static int seal_instance(struct crednotary_bpf *skel, const char *dir, struct bpf_link *sweep)
+{
+	const struct bpf_object_skeleton *sk = skel->skeleton;
+	LIBBPF_OPTS(bpf_test_run_opts, topts);
+	struct dirent *de;
+	char path[512];
+	DIR *d;
+	int err;
+
+	/* the skeleton entries have the size the generator used, not necessarily ours */
+	for (int i = 0; i < sk->map_cnt; i++) {
+		const struct bpf_map_skeleton *ms =
+			(const void *)((const char *)sk->maps + (size_t)i * sk->map_skel_sz);
+		struct bpf_map *m = ms->map ? *ms->map : NULL;
+
+		err = seal_add_id(skel, PG_OBJ_MAP, m ? bpf_map__fd(m) : -1);
+		if (err)
+			return err;
+	}
+	for (int i = 0; i < sk->prog_cnt; i++) {
+		const struct bpf_prog_skeleton *ps =
+			(const void *)((const char *)sk->progs + (size_t)i * sk->prog_skel_sz);
+		struct bpf_program *prog = *ps->prog;
+		struct bpf_link *l = ps->link ? *ps->link : NULL;
+
+		err = seal_add_id(skel, PG_OBJ_PROG, bpf_program__fd(prog));
+		if (!err && l)
+			err = seal_add_id(skel, PG_OBJ_LINK, bpf_link__fd(l));
+		if (err)
+			return err;
+	}
+	if (sweep && (err = seal_add_id(skel, PG_OBJ_LINK, bpf_link__fd(sweep))))
+		return err;
+	if ((err = seal_add_ino(skel, dir)))
+		return err;
+	d = opendir(dir);
+	if (!d)
+		return -errno;
+	while ((de = readdir(d))) {
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		err = seal_add_ino(skel, path);
+		if (err) {
+			closedir(d);
+			return err;
+		}
+	}
+	closedir(d);
+	sealed_dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (sealed_dirfd < 0)
+		return -errno;
+	err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.pg_seal), &topts);
+	if (err)
+		return -errno;
+	if (topts.retval)
+		return -EIO;
+	seal_warn("/proc/sys/kernel/modules_disabled", "1", "kernel modules can still be loaded (set kernel.modules_disabled=1)");
+	seal_warn("/proc/sys/kernel/kexec_load_disabled", "1", "kexec can still load a kernel without CredNotary (set kernel.kexec_load_disabled=1)");
+	seal_warn("/sys/kernel/security/lockdown", "[integrity]", "kernel lockdown is not in integrity mode, /dev/mem and similar stay open");
+	printf("[crednotary] SEALED: bpf() on our objects, the pins and this process are out of reach, even for root, until reboot\n");
+	fflush(stdout);
+	return 0;
+}
+#else
+static int seal_instance(struct crednotary_bpf *skel, const char *dir, struct bpf_link *sweep)
+{
+	return -ENOTSUP;
+}
+#endif
+
+/*
  * The in-kernel sweep needs a build with bpf_timer and the open-coded task
  * iterator (kernel >= 6.7, kfunc bpf_iter_task_new).
  */
@@ -541,10 +699,11 @@ static int watch_events(const char *dir, int timeout)
 
 static void usage(const char *p)
 {
-	fprintf(stderr, "usage: %s [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T|-N] [-P dir]\n"
+	fprintf(stderr, "usage: %s [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T|-N] [-P dir [-S]]\n"
 			"       -q dir cgroup v2 for quarantine mode (default /sys/fs/cgroup/crednotary-quarantine)\n"
 			"       -s ms  interval of the sweep over all tasks (default 1000, 0 = off)\n"
 			"       -T     in-kernel sweep (bpf_timer); the default with -P on Linux >= 6.7 (full build), so that the sweep outlives the loader\n"
+			"       -S     seal (needs -P): until reboot, not even root can detach, open or remove this instance or signal its loader\n"
 			"       -N     sweep run by the loader even with -P (the sweep then stops when the loader exits)\n"
 			"       %s -U dir    (orderly detach of a pinned instance)\n"
 			"       %s -E dir [-t s]  (print the events of a pinned instance)\n", p, p, p);
@@ -559,10 +718,10 @@ int main(int argc, char **argv)
 	int nextra = 0, opt, err, timeout = 0, sweep_ms = 1000;
 	struct bpf_link *sweep = NULL;
 	long long next_sweep;
-	bool verbose = false, ktimer = false, force_timer = false, no_timer = false;
+	bool verbose = false, ktimer = false, force_timer = false, no_timer = false, seal = false;
 	time_t start;
 
-	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:E:TNh")) != -1) {
+	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:E:TNSh")) != -1) {
 		switch (opt) {
 		case 'm':
 			if (!strcmp(optarg, "log"))
@@ -608,6 +767,9 @@ int main(int argc, char **argv)
 		case 'N':
 			no_timer = true;
 			break;
+		case 'S':
+			seal = true;
+			break;
 		case 'E':
 			watch_dir = optarg;
 			break;
@@ -617,6 +779,10 @@ int main(int argc, char **argv)
 	}
 	if (watch_dir)
 		return watch_events(watch_dir, timeout);
+	if (seal && !pin_dir) {
+		fprintf(stderr, "crednotary: -S needs -P\n");
+		return 2;
+	}
 
 	if (quarantine_dir && !quarantine_mode)
 		usage(argv[0]);	/* -q is valid only with -m quarantine */
@@ -628,6 +794,19 @@ int main(int argc, char **argv)
 	}
 	skel->rodata->pg_mode = mode;
 	skel->rodata->pg_verbose = verbose;
+#ifndef PG_COMPAT
+	skel->rodata->pg_seal_cfg = seal;
+	if (!seal) {
+		/* only a sealed instance pays for inode_permission and bpf_prog_load */
+		bpf_program__set_autoload(skel->progs.pg_inode_permission, false);
+		bpf_program__set_autoload(skel->progs.pg_bpf_prog_load, false);
+	}
+#else
+	if (seal) {
+		fprintf(stderr, "crednotary: -S needs the full build (Linux >= 6.13)\n");
+		return 2;
+	}
+#endif
 	/* the iterators are attached by hand after the other programs */
 	bpf_program__set_autoattach(skel->progs.pg_snapshot, false);
 	bpf_program__set_autoattach(skel->progs.pg_sweep, false);
@@ -717,6 +896,13 @@ int main(int argc, char **argv)
 		if (!sweep) {
 			err = -errno;
 			fprintf(stderr, "crednotary: sweep attach failed: %d\n", err);
+			goto out;
+		}
+	}
+	if (seal) {
+		err = seal_instance(skel, pin_dir, sweep);
+		if (err) {
+			fprintf(stderr, "crednotary: seal failed: %s\n", strerror(-err));
 			goto out;
 		}
 	}

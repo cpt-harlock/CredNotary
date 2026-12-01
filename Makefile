@@ -75,7 +75,15 @@ oldk-privsim:
 	$(MAKE) -C $(OLDK) M=$(BUILD)/oldk/privsim-$(OLDK_VER) \
 		$(if $(filter 5.%,$(OLDK_VER)),PAHOLE=$(CURDIR)/vm/pahole-compat.py) modules
 
-helpers: $(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap
+helpers: $(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap \
+	$(BUILD)/obj/seal-fmodret.bpf.o $(BUILD)/obj/seal-benign.bpf.o $(BUILD)/fdsteal
+
+$(BUILD)/fdsteal: tests/helpers/fdsteal.c | $(BUILD)/obj
+	$(CC) -static -O2 -Wall $< -o $@
+
+# BPF objects for tests/seal.sh
+$(BUILD)/obj/seal-%.bpf.o: tests/helpers/seal-%.bpf.c include/vmlinux.h | $(BUILD)/obj
+	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 $(BUILD)/suid-check: tests/helpers/suid-check.c | $(BUILD)/obj
 	$(CC) -static -O2 -Wall $< -o $@
@@ -99,7 +107,7 @@ docs:
 
 clean:
 	rm -rf $(BUILD)/obj $(BUILD)/crednotary $(addprefix $(BUILD)/crednotary-,$(CN_VARIANTS)) \
-		$(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap $(BUILD)/pgbench
+		$(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap $(BUILD)/pgbench $(BUILD)/fdsteal
 	$(MAKE) -C testmod KDIR=$(KSRC) clean
 
 .PHONY: all deps crednotary crednotary-compat testmod oldk-privsim helpers bench docs clean

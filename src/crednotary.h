@@ -19,6 +19,7 @@ enum pg_event_type {
 	PG_EV_UMH_EXEC_BLOCKED	= 3,	/* usermode helper executing a binary not in the allowlist */
 	PG_EV_UMH_REQUEST	= 4,	/* usermode helper request for a path not in the allowlist */
 	PG_EV_AUTH_GAIN		= 5,	/* legitimate privilege gain (only with -v) */
+	PG_EV_SEAL_DENIED	= 6,	/* -S: an operation on CredNotary's own objects was denied */
 };
 
 /* Checkpoint / hook that raised the event */
@@ -37,6 +38,9 @@ enum pg_hook {
 	PG_H_BPF,	/* bpf() */
 	PG_H_SYSCALL,	/* system call entry (tp_btf/sys_enter) */
 	PG_H_SWEEP,	/* periodic sweep of all tasks (iter/task) */
+	PG_H_SEAL_BPF,	/* -S: bpf() on a CredNotary map, program or link, or a bpf_prog_load fmod_ret */
+	PG_H_SEAL_FS,	/* -S: inode_permission/unlink/rename/rmdir on the pinned objects */
+	PG_H_SEAL_TASK,	/* -S: signal or ptrace aimed at the loader */
 };
 
 /* Reason for the event (reason field) */
@@ -74,6 +78,24 @@ struct pg_event {
 	unsigned int reason;	/* enum pg_reason */
 	char comm[16];
 	char path[PG_PATH_LEN];
+};
+
+
+/* -S (seal): indexes of the pg_ctl array, and the keys of the sets of protected objects */
+#define PG_CTL_ENABLED	0
+#define PG_CTL_SEALED	1
+
+enum pg_obj_kind { PG_OBJ_MAP = 1, PG_OBJ_PROG, PG_OBJ_LINK };
+
+struct pg_id_key {		/* sealed_ids: BPF object ids */
+	__u32 kind;
+	__u32 id;
+};
+
+struct pg_ino_key {		/* sealed_inos: inodes of the pins (ino 0 = the superblock) */
+	__u32 dev;		/* kernel dev_t of the bpffs superblock */
+	__u32 pad;
+	__u64 ino;
 };
 
 #endif
