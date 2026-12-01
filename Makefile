@@ -67,12 +67,13 @@ testmod:
 
 # privsim for an older kernel tree, in build/oldk/privsim-<version>/ (used by
 # tests/crednotary-oldk.sh):   make oldk-privsim OLDK=~/kernels/old/linux-5.15
+# (KCC=gcc-14: the compiler the kernel was built with, see vm/build-kernel.sh)
 OLDK_VER = $(shell $(MAKE) -s -C $(OLDK) kernelversion)
 oldk-privsim:
 	@[ -n "$(OLDK)" ] || { echo "usage: make oldk-privsim OLDK=<kernel tree>"; exit 1; }
 	mkdir -p $(BUILD)/oldk/privsim-$(OLDK_VER)
 	cp testmod/privsim.c testmod/privsim.h testmod/Makefile $(BUILD)/oldk/privsim-$(OLDK_VER)/
-	$(MAKE) -C $(OLDK) M=$(BUILD)/oldk/privsim-$(OLDK_VER) \
+	$(MAKE) -C $(OLDK) M=$(BUILD)/oldk/privsim-$(OLDK_VER) CC=$(or $(KCC),gcc) \
 		$(if $(filter 5.%,$(OLDK_VER)),PAHOLE=$(CURDIR)/vm/pahole-compat.py) modules
 
 helpers: $(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap \

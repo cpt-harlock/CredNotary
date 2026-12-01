@@ -3,6 +3,7 @@
 # what CredNotary (BPF LSM, BTF, fentry) and privsim need.
 #   vm/build-kernel.sh 5.15             -> ~/kernels/old/linux-5.15/arch/x86/boot/bzImage
 #   EXTRA_CONFIG="USER_NS IO_URING" vm/build-kernel.sh 5.11.22
+#   KCC=gcc-14 vm/build-kernel.sh 6.2    (with gcc 15 kernels before 6.14 need an older compiler)
 # Download and verify the tarball first (sha256sums.asc on kernel.org), into
 # ~/kernels/old (or OLD_KERNELS). Then:  KERNEL=<bzImage> vm/run.sh ...
 set -eu
@@ -20,6 +21,9 @@ major=${V%%.*}; rest=${V#*.}; minor=${rest%%.*}
 # kind_flag on enums): without valid BTF there is no BPF LSM and no modules
 PAHOLE_ARG=
 [ "$major" -lt 6 ] && PAHOLE_ARG="PAHOLE=$HERE/pahole-compat.py"
+# gcc 15 defaults to C23, where bool and false are keywords: kernels before 6.14 break
+# in the real-mode code. KCC=gcc-14 (or any older gcc) builds them.
+CC_ARG="CC=${KCC:-gcc}"
 
 # gcc >= 12 flags a use-after-free in libsubcmd's xrealloc() (tools are built
 # with -Werror): apply the upstream fix (commit 52a9dab6d892)
@@ -45,8 +49,8 @@ if s2 != s:
 	open(p, 'w').write(s2)
 EOF
 
-make -s defconfig
-make -s kvm_guest.config
+make -s $CC_ARG defconfig
+make -s $CC_ARG kvm_guest.config
 C=scripts/config
 $C -e BPF -e BPF_SYSCALL -e BPF_JIT -e BPF_JIT_ALWAYS_ON -e BPF_LSM -e BPF_EVENTS \
    -e SECURITY -e SECURITYFS -e SECURITY_NETWORK \
@@ -61,9 +65,9 @@ $C -e BPF -e BPF_SYSCALL -e BPF_JIT -e BPF_JIT_ALWAYS_ON -e BPF_LSM -e BPF_EVENT
    -e CHECKPOINT_RESTORE -e FHANDLE \
    -e KALLSYMS -e KALLSYMS_ALL -d WERROR
 for o in ${EXTRA_CONFIG:-}; do $C -e "$o"; done
-make -s olddefconfig
+make -s $CC_ARG olddefconfig
 for o in BPF_LSM DEBUG_INFO_BTF FUNCTION_TRACER 9P_FS KALLSYMS_ALL; do
 	grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o is not set" >&2; exit 1; }
 done
-make -j"$JOBS" $PAHOLE_ARG bzImage modules
+make -j"$JOBS" $CC_ARG $PAHOLE_ARG bzImage modules
 echo "kernel: $SRC/arch/x86/boot/bzImage"

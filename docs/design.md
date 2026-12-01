@@ -542,7 +542,7 @@ The first violation flags the task and emits an event; later ones are enforced s
 
 The loader fills the two sets, opens the directory and runs a `syscall` program, `pg_seal`, once: it marks the calling task as the loader and sets `pg_ctl[PG_CTL_SEALED]`. Each denial emits a `SEAL_DENIED` event with the hook (`seal_bpf`, `seal_fs`, `seal_task`). The two programs that run on hot paths, `inode_permission` and `bpf_prog_load`, are loaded only with `-S`. The loader also warns if `kernel.modules_disabled`, `kernel.kexec_load_disabled` or `lockdown=integrity` are not set, because a module, a `kexec` or `/dev/mem` would go around the seal. `-S` needs the full build (not the compat variants) and `-P`, and refuses `-t`: if the loader exits, root can detach the pinned links by unmounting bpffs lazily.
 
-The seal is opt-in because it removes the administrator's way out, and because it costs one invocation per path component: in a KVM guest `stat` on an 8-component path went from 1.22x to 1.68x of the baseline, and `open` from 1.35x to 1.56x (one run, 5 rounds, Linux 7.3.7).
+The seal is opt-in because it removes the administrator's way out, and because it costs one invocation per path component: in a KVM guest `stat` on an 8-component path went from 1.22x to 1.69x of the baseline (range 1.67–1.70x), and `open` from 1.34x to 1.54x (1.53–1.56x), about 50 ns per path component; `seteuid`, `fork` and `exec` did not change beyond noise (median and range over five boots of Linux 7.3.7, each with five rounds).
 
 ### 4.15 Performance
 

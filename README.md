@@ -65,7 +65,7 @@ crednotary -E dir [-t seconds]
 | `-P dir` | pins the links, the on/off switch, the event ring buffer and the sweep timer in `dir` (bpffs): 41 pins on Linux 7.3.7 |
 | `-T` | sweep in the kernel (a `bpf_timer`). It is the default with `-P` on Linux ≥ 6.7 (full build), so that the sweep outlives the loader; `-T` fails where it is not supported |
 | `-N` | sweep run by the loader even with `-P`; it stops when the loader exits |
-| `-S` | seals the instance (needs `-P`; the loader must keep running, so no `-t`): until reboot, not even root can detach it, open its maps, programs or links, remove its pins, or signal or trace its loader. There is no unseal, so `-U` and `-E` stop working. Costs about 45 ns per path component; see [`docs/design.md`](docs/design.md#414-self-protection) |
+| `-S` | seals the instance (needs `-P`; the loader must keep running, so no `-t`): until reboot, not even root can detach it, open its maps, programs or links, remove its pins, or signal or trace its loader. There is no unseal, so `-U` and `-E` stop working. Costs about 50 ns per path component (`stat` 1.22× → 1.69× of the baseline, `open` 1.34× → 1.54×); see [`docs/design.md`](docs/design.md#414-self-protection) |
 | `-U dir` | orderly detach of a pinned instance |
 | `-E dir` | prints the events of a pinned instance, including those produced while no loader was running (one reader at a time) |
 
