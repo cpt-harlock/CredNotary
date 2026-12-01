@@ -440,6 +440,26 @@ static int unpin_all(const char *dir)
 }
 
 /*
+ * The in-kernel sweep needs a build with bpf_timer and the open-coded task
+ * iterator (kernel >= 6.7, kfunc bpf_iter_task_new).
+ */
+static bool timer_supported(void)
+{
+#ifdef PG_COMPAT
+	return false;
+#else
+	struct btf *vmlinux = btf__load_vmlinux_btf();
+	bool ok;
+
+	if (!vmlinux)
+		return false;
+	ok = btf__find_by_name_kind(vmlinux, "bpf_iter_task_new", BTF_KIND_FUNC) >= 0;
+	btf__free(vmlinux);
+	return ok;
+#endif
+}
+
+/*
  * Old kernels: programs attached to LSM hooks or functions that the kernel
  * lacks (task_fix_setgroups < 6.1, inode_get_acl < 6.2) are not loaded.
  * The fentry/set_groups fallback is needed only where task_fix_setgroups is
@@ -521,10 +541,11 @@ static int watch_events(const char *dir, int timeout)
 
 static void usage(const char *p)
 {
-	fprintf(stderr, "usage: %s [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T] [-P dir]\n"
+	fprintf(stderr, "usage: %s [-m log|block|kill|quarantine] [-q cgroup] [-v] [-a /path/helper]... [-t seconds] [-s ms] [-T|-N] [-P dir]\n"
 			"       -q dir cgroup v2 for quarantine mode (default /sys/fs/cgroup/crednotary-quarantine)\n"
 			"       -s ms  interval of the sweep over all tasks (default 1000, 0 = off)\n"
-			"       -T     in-kernel sweep (bpf_timer) instead of the loader's; with -P it keeps running after the loader exits\n"
+			"       -T     in-kernel sweep (bpf_timer); the default with -P on Linux >= 6.7 (full build), so that the sweep outlives the loader\n"
+			"       -N     sweep run by the loader even with -P (the sweep then stops when the loader exits)\n"
 			"       %s -U dir    (orderly detach of a pinned instance)\n"
 			"       %s -E dir [-t s]  (print the events of a pinned instance)\n", p, p, p);
 	exit(2);
@@ -538,10 +559,10 @@ int main(int argc, char **argv)
 	int nextra = 0, opt, err, timeout = 0, sweep_ms = 1000;
 	struct bpf_link *sweep = NULL;
 	long long next_sweep;
-	bool verbose = false, ktimer = false;
+	bool verbose = false, ktimer = false, force_timer = false, no_timer = false;
 	time_t start;
 
-	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:E:Th")) != -1) {
+	while ((opt = getopt(argc, argv, "m:q:va:t:s:P:U:E:TNh")) != -1) {
 		switch (opt) {
 		case 'm':
 			if (!strcmp(optarg, "log"))
@@ -582,7 +603,10 @@ int main(int argc, char **argv)
 		case 'U':
 			return unpin_all(optarg);
 		case 'T':
-			ktimer = true;
+			force_timer = true;
+			break;
+		case 'N':
+			no_timer = true;
 			break;
 		case 'E':
 			watch_dir = optarg;
@@ -613,6 +637,16 @@ int main(int argc, char **argv)
 		fprintf(stderr, "crednotary: vmlinux BTF: %s\n", strerror(-err));
 		goto out;
 	}
+	/*
+	 * With -P the protection must not depend on the loader, so the sweep moves
+	 * into the kernel when it can (-T insists, -N opts out).
+	 */
+	if (force_timer && !timer_supported()) {
+		fprintf(stderr, "crednotary: -T needs the full build on Linux >= 6.7\n");
+		err = -ENOTSUP;
+		goto out;
+	}
+	ktimer = !no_timer && (force_timer || (pin_dir && timer_supported()));
 	if (quarantine_dir) {
 		err = quarantine_setup(quarantine_dir);
 		if (err) {

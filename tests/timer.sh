@@ -38,12 +38,12 @@ dormant() {	# verdict by elapsed time: a sweep kills the task within ~0.3 s, oth
 }
 
 echo "---- loader exited, no sweep at all (expected: killed-after-spin)"
-start_pinned
+start_pinned -N
 dormant no-sweep
 $PG -U $PINS >/dev/null
 
-echo "---- loader exited, in-kernel sweep (expected: killed-by-sweep)"
-start_pinned -T
+echo "---- loader exited, in-kernel sweep, the default with -P (expected: killed-by-sweep)"
+start_pinned
 echo "RESULT pins: $(ls $PINS | wc -l) pg_timer=$([ -e $PINS/pg_timer ] && echo yes || echo no)"
 dormant timer-sweep
 echo "---- the event produced while no loader ran is still in the pinned ring buffer"
