@@ -142,7 +142,7 @@ Measured in a QEMU/KVM guest on Linux 7.3.1; the scripts above reproduce them.
 - **Simulated attacks:** the 11 credential scenarios of `tests/crednotary.sh` and the `modprobe_path` hijack are all detected, and in `block`, `kill` and `quarantine` mode the stolen privileges are never used. The suite gives the same outcomes on 5.11.22, 5.15, 6.2 and 6.8.12.
 - **False positives:** none in the lab workloads, and no event on Debian 13 from boot to shutdown across the workloads listed above.
 - **Linux 7.3.7:** the same suite gives the same 105 outcomes, the overhead is within run-to-run variation of the 7.3.1 numbers, and the Debian 13 workloads, also with `-T`, raise no event.
-- **Overhead:** +54 ns per system call, +24–34% on `stat` and `open`, 2.07× on a `seteuid` pair, fork and exec within noise; one sweep pass costs about 0.5 µs per task with the loader's iterator, and in the in-kernel sweep about 2 µs for 79 tasks, 99 µs for 1080 and 1.3 ms for 4082.
+- **Overhead:** +54 ns per system call, +24–34% on `stat` and `open`, 2.07× on a `seteuid` pair, fork and exec within noise; one sweep pass costs about 0.5 µs per task with the loader's iterator, and in the in-kernel sweep (one sample per size, two runs) 2–9 µs for 79 tasks, 99–282 µs for 1080 and 1.3–1.7 ms for 4082.
 
 These numbers come from a guest, not from bare metal, and the attacks are simulated end states, not real exploits.
 

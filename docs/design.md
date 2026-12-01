@@ -534,7 +534,7 @@ The first violation flags the task and emits an event; later ones are enforced s
 
 - **Direct loads:** on the hot paths creds are read with direct loads through BTF pointers (`t->real_cred->uid.val`), not with `BPF_CORE_READ`, which calls `bpf_probe_read_kernel` for every field. This cuts the cost of a checkpoint by about four times. The only cred read through a helper that remains copies the supplementary GIDs: the array is a flexible member, and BPF cannot index it directly.
 - **Per-operation hooks** instead of `inode_permission`: see 4.7.
-- **The timer sweep** runs in softirq context. In a KVM guest one pass took about 2 µs with 79 tasks, 99 µs with 1080 and 1.3 ms with 4082, so on a large system the CPU that runs the callback is busy for about a millisecond every period. The effect on the latency of other tasks on that CPU has not been measured.
+- **The timer sweep** runs in softirq context. In a KVM guest one pass took 2–9 µs with 79 tasks, 99–282 µs with 1080 and 1.3–1.7 ms with 4082 (one sample per size, two runs), so on a large system the CPU that runs the callback is busy for more than a millisecond every period. The effect on the latency of other tasks on that CPU has not been measured.
 
 ## 5. Limitations and ways around CredNotary
 
