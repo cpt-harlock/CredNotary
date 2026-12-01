@@ -25,6 +25,7 @@ blocked() {	# the unprivileged overwrite must not read the secret
 
 echo "---- control: -S needs -P"
 $PG -m block -S -t 1 >/dev/null 2>&1; r "seal-without-pins: rc=$? (expected 2)"
+$PG -m block -S -P $PINS -t 1 >/dev/null 2>&1; r "seal-with-timeout: rc=$? (expected 2)"
 
 echo "---- control: without -S, root removes the pins and the instance is gone"
 : > /tmp/pg.log

@@ -703,7 +703,7 @@ static void usage(const char *p)
 			"       -q dir cgroup v2 for quarantine mode (default /sys/fs/cgroup/crednotary-quarantine)\n"
 			"       -s ms  interval of the sweep over all tasks (default 1000, 0 = off)\n"
 			"       -T     in-kernel sweep (bpf_timer); the default with -P on Linux >= 6.7 (full build), so that the sweep outlives the loader\n"
-			"       -S     seal (needs -P): until reboot, not even root can detach, open or remove this instance or signal its loader\n"
+			"       -S     seal (needs -P, the loader must keep running): until reboot, not even root can detach, open or remove this instance or signal its loader\n"
 			"       -N     sweep run by the loader even with -P (the sweep then stops when the loader exits)\n"
 			"       %s -U dir    (orderly detach of a pinned instance)\n"
 			"       %s -E dir [-t s]  (print the events of a pinned instance)\n", p, p, p);
@@ -779,8 +779,9 @@ int main(int argc, char **argv)
 	}
 	if (watch_dir)
 		return watch_events(watch_dir, timeout);
-	if (seal && !pin_dir) {
-		fprintf(stderr, "crednotary: -S needs -P\n");
+	if (seal && (!pin_dir || timeout)) {
+		/* the loader holds the pin directory: if it exits, root can umount -l bpffs */
+		fprintf(stderr, "crednotary: -S needs -P and a loader that keeps running (no -t)\n");
 		return 2;
 	}
 
