@@ -77,7 +77,8 @@ oldk-privsim:
 		$(if $(filter 5.%,$(OLDK_VER)),PAHOLE=$(CURDIR)/vm/pahole-compat.py) modules
 
 helpers: $(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap \
-	$(BUILD)/obj/seal-fmodret.bpf.o $(BUILD)/obj/seal-benign.bpf.o $(BUILD)/fdsteal
+	$(BUILD)/obj/seal-fmodret.bpf.o $(BUILD)/obj/seal-benign.bpf.o $(BUILD)/fdsteal \
+	$(BUILD)/cve-root-check
 
 $(BUILD)/fdsteal: tests/helpers/fdsteal.c | $(BUILD)/obj
 	$(CC) -static -O2 -Wall $< -o $@
@@ -98,6 +99,9 @@ $(BUILD)/runas: tests/helpers/runas.c | $(BUILD)/obj
 $(BUILD)/privsim-test: tests/helpers/privsim-test.c testmod/privsim.h | $(BUILD)/obj
 	$(CC) -static -O2 -Wall -Itestmod $< -o $@
 
+$(BUILD)/cve-root-check: tests/helpers/cve-root-check.c | $(BUILD)/obj
+	$(CC) -static -O2 -Wall $< -o $@
+
 bench: $(BUILD)/pgbench
 
 $(BUILD)/pgbench: bench/pgbench.c | $(BUILD)/obj
@@ -108,7 +112,8 @@ docs:
 
 clean:
 	rm -rf $(BUILD)/obj $(BUILD)/crednotary $(addprefix $(BUILD)/crednotary-,$(CN_VARIANTS)) \
-		$(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap $(BUILD)/pgbench $(BUILD)/fdsteal
+		$(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap $(BUILD)/pgbench $(BUILD)/fdsteal \
+		$(BUILD)/cve-root-check
 	$(MAKE) -C testmod KDIR=$(KSRC) clean
 
 .PHONY: all deps crednotary crednotary-compat testmod oldk-privsim helpers bench docs clean

@@ -89,7 +89,7 @@ The allowlist of usermode helpers starts from the current value of `/proc/sys/ke
 [crednotary] CRED_TAMPER hook=inode pid=246 ppid=98 comm=privsim-test cred uid=0 euid=0 vs shadow uid=1000 euid=1000 ptr_swapped=0 gain=uid,gid,caps,id_change reason=fields action=denied(-1)
 ```
 
-The fields are described in [`docs/design.md`](docs/design.md#6-events).
+The fields are described in [`docs/design.md`](docs/design.md#7-events).
 
 ## Testing
 

@@ -1,0 +1,6 @@
+[submodule "cve/CVE-2025-21756"]
+	path = cve/CVE-2025-21756
+	url = https://github.com/hoefler02/CVE-2025-21756.git
+[submodule "cve/CVE-2025-21756-improved"]
+	path = cve/CVE-2025-21756-improved
+	url = https://github.com/khoatran107/cve-2025-21756.git

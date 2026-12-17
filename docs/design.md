@@ -6,9 +6,10 @@ This document explains what CredNotary protects, how the kernel changes credenti
 2. [When they change: the legitimate paths](#2-when-they-change-the-legitimate-paths)
 3. [How attacks bypass the protocol](#3-how-attacks-bypass-the-protocol)
 4. [How CredNotary works](#4-how-crednotary-works)
-5. [Limitations and ways around CredNotary](#5-limitations-and-ways-around-crednotary)
-6. [Events](#6-events)
-7. [Code map](#7-code-map)
+5. [Evaluation against public CVEs](#5-evaluation-against-public-cves)
+6. [Limitations and ways around CredNotary](#6-limitations-and-ways-around-crednotary)
+7. [Events](#7-events)
+8. [Code map](#8-code-map)
 
 ---
 
@@ -114,7 +115,7 @@ flowchart TB
     classDef out fill:#dff0d8,stroke:#3c763d,color:#000
 ```
 
-Section 4 explains each step of the figure; section 5 lists the routes that this figure does not cover.
+Section 4 explains each step of the figure; section 6 lists the routes that this figure does not cover.
 
 ## 4. How CredNotary works
 
@@ -550,7 +551,24 @@ The seal is opt-in because it removes the administrator's way out, and because i
 - **Per-operation hooks** instead of `inode_permission`: see 4.7.
 - **The timer sweep** runs in softirq context. In a KVM guest one pass took 2–9 µs with 79 tasks, 99–282 µs with 1080 and 1.3–1.7 ms with 4082 (one sample per size, two runs), so on a large system the CPU that runs the callback is busy for more than a millisecond every period. The effect on the latency of other tasks on that CPU has not been measured.
 
-## 5. Limitations and ways around CredNotary
+## 5. Evaluation against public CVEs
+
+Section 3 and 4 are checked against the simulated primitives of `testmod/privsim.c`: eleven final states plus the usermode-helper redirect, produced by a lab kernel module rather than by a real vulnerability. This section adds two public, n-day privilege-escalation exploits, built and run unmodified against the upstream kernel version each one targets, with no simulated primitive involved.
+
+**Method.** Each exploit is the published proof of concept, compiled with its own build script and run as an unprivileged user (uid 1000) inside the lab VM, against a kernel built from the exact upstream source tree and `.config` the writeup specifies. Three modes: `baseline` (CredNotary absent, to confirm the exploit reaches root on that kernel), `block` and `kill` (`crednotary-compat`, the 5.13–6.12 compatibility build of 4.15/README). A root-owned secret file, unreadable by uid 1000, is the privilege probe in all three modes.
+
+| CVE | class | kernel | baseline | block | kill |
+|---|---|---|---|---|---|
+| CVE-2025-21702 | G1 | 6.6.64 | root, secret read | `UNAUTH_COMMIT`, denied | `UNAUTH_COMMIT`, SIGKILL |
+| CVE-2025-21756 | G1 | 6.6.75 | root, secret read | `UNAUTH_COMMIT`, denied | `UNAUTH_COMMIT`, SIGKILL |
+
+**CVE-2025-21702 and CVE-2025-21756** are both use-after-free vulnerabilities in the vsock transport (`net/vmw_vsock`), reachable by an unprivileged local user; both exploits drive the bug to a forged `commit_creds` call from a task that holds no checkpoint token for it, the class-G1 route of 4.6. Without CredNotary both reach a root shell and read the secret (`ROOT_SHELL_OK`, `uid=0(root) gid=0(root)`). With CredNotary running, `commit_creds` sees the gain (`gain=uid,gid,caps,id_change` or `gain=uid,gid,userns_escape,id_change`, depending on the exploit's path to root) with no matching token (`reason=no_token`) and emits `UNAUTH_COMMIT`; the shadow is not updated, so the forged credentials never become the reference. In `block` mode the commit is denied and the exploit itself fails on the result (CVE-2025-21702's PoC segfaults right after; CVE-2025-21756's exits cleanly without root); in `kill` mode the task is killed (SIGKILL) before it can use the forged credentials. Neither run needed a change to the detection logic: it is the path already checked against the simulated primitive in 4.6, now triggered by the real bug instead of `testmod`.
+
+**CVE-2025-39964** (af_alg out-of-bounds, STAR-2025-0046) was prepared the same way but is not a result: on both attempts the baseline kernel panics (`__list_del_entry_valid_or_report`, "Kernel panic - not syncing: Fatal exception") before the exploit reaches the vulnerable code path. The panic reproduces with CredNotary absent, so it is a kernel/config mismatch in this lab build, not a detection outcome; it is listed for transparency rather than left out.
+
+**What this does and does not show.** Two completed exploits is a small sample, and both land in G1, the class with the most direct evidence already (4.6): an unauthorized `commit_creds`. It shows that the detection generalizes from a lab-simulated final state to the memory corruption and control flow of two real, independently written exploits, unmodified, which the simulated primitives alone cannot show. It says nothing about the other classes (G2, G3, G4) against real bugs, or about exploits that never call `commit_creds`.
+
+## 6. Limitations and ways around CredNotary
 
 Section 3 assumes an attacker who goes after the credentials or a helper path and does not care about CredNotary. An attacker who knows CredNotary is running has the routes in the next figure. Red boxes are the attacker's strategies and purple boxes the concrete steps; orange outcomes go undetected, yellow ones are partial.
 
@@ -602,7 +620,7 @@ flowchart LR
 **A property, not a bypass**
 - **Detection at use:** CredNotary sees the tampering at the first checkpoint or at the first sweep, so within 1 s, not at the time of the write. If the task never uses the stolen privileges, the attack has no effect.
 
-## 6. Events
+## 7. Events
 
 One line per event on stdout:
 
@@ -622,7 +640,7 @@ One line per event on stdout:
 | `ptr_swapped` | 0 = fields, 1 = `real_cred` swapped, 2 = `cred` redirected |
 | `action` | `logged`, `denied(-1)` (EPERM), `SIGKILL` |
 
-## 7. Code map
+## 8. Code map
 
 | File | Contents |
 |---|---|
