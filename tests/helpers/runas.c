@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/prctl.h>
 
 int main(int argc, char **argv)
 {
@@ -28,6 +29,10 @@ int main(int argc, char **argv)
 		perror("runas: drop privileges");
 		return 1;
 	}
+	/* the setuid transition clears dumpable, which makes the kernel refuse
+	 * writes to /proc/self/uid_map (EPERM) for PoCs that unshare(CLONE_NEWUSER);
+	 * restore it: the process is still fully unprivileged */
+	prctl(PR_SET_DUMPABLE, 1);
 	execvp(argv[2], &argv[2]);
 	perror("runas: exec");
 	return 127;

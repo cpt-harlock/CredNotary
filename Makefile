@@ -78,7 +78,7 @@ oldk-privsim:
 
 helpers: $(BUILD)/runas $(BUILD)/privsim-test $(BUILD)/suid-check $(BUILD)/setfcap \
 	$(BUILD)/obj/seal-fmodret.bpf.o $(BUILD)/obj/seal-benign.bpf.o $(BUILD)/fdsteal \
-	$(BUILD)/cve-root-check
+	$(BUILD)/cve-root-check $(BUILD)/unshare-helper
 
 $(BUILD)/fdsteal: tests/helpers/fdsteal.c | $(BUILD)/obj
 	$(CC) -static -O2 -Wall $< -o $@
@@ -100,6 +100,9 @@ $(BUILD)/privsim-test: tests/helpers/privsim-test.c testmod/privsim.h | $(BUILD)
 	$(CC) -static -O2 -Wall -Itestmod $< -o $@
 
 $(BUILD)/cve-root-check: tests/helpers/cve-root-check.c | $(BUILD)/obj
+	$(CC) -static -O2 -Wall $< -o $@
+
+$(BUILD)/unshare-helper: tests/helpers/unshare-helper.c | $(BUILD)/obj
 	$(CC) -static -O2 -Wall $< -o $@
 
 bench: $(BUILD)/pgbench

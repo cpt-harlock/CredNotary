@@ -66,6 +66,12 @@ $C -e BPF -e BPF_SYSCALL -e BPF_JIT -e BPF_JIT_ALWAYS_ON -e BPF_LSM -e BPF_EVENT
    -e KALLSYMS -e KALLSYMS_ALL -d WERROR
 for o in ${EXTRA_CONFIG:-}; do $C -e "$o"; done
 make -s $CC_ARG olddefconfig
+# NF_BUILTIN_ALL=1: force every netfilter/nftables symbol built-in (=y), so the
+# lab VM (which loads no modules) can run the nf_tables/xtables PoCs.
+if [ -n "${NF_BUILTIN_ALL:-}" ]; then
+	sed -i -E 's/^# (CONFIG_(NETFILTER|NF_|NFT_)[A-Z0-9_]+) is not set/\1=y/; s/^(CONFIG_(NETFILTER|NF_|NFT_)[A-Z0-9_]+)=m/\1=y/' .config
+	make -s $CC_ARG olddefconfig
+fi
 for o in BPF_LSM DEBUG_INFO_BTF FUNCTION_TRACER 9P_FS KALLSYMS_ALL; do
 	grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o is not set" >&2; exit 1; }
 done
